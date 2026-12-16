@@ -28,10 +28,72 @@ fn token() -> Option<collie_whistle::Token> {
     }
 }
 
+#[cfg(unix)]
+fn parse_listen_fd(value: &std::ffi::OsStr) -> Result<std::os::unix::io::RawFd, String> {
+    let s = value
+        .to_str()
+        .ok_or_else(|| "it is not valid UTF-8".to_string())?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "expected a non-negative file descriptor, got {s:?}"
+        ));
+    }
+    s.parse::<std::os::unix::io::RawFd>()
+        .map_err(|_| format!("file descriptor out of range: {s:?}"))
+}
+
+#[cfg(unix)]
+fn listener_from_fd(
+    fd: std::os::unix::io::RawFd,
+) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    use std::mem::ManuallyDrop;
+    use std::os::unix::io::FromRawFd;
+
+    // Keep the fd unowned until `local_addr()` confirms it is an open IP socket:
+    // if a caller mistakenly passes stderr (2), dropping TcpListener on error
+    // would close stderr before the error message is printed.
+    // SAFETY: The caller explicitly supplied `fd` via `WHISTLE_LISTEN_FD`.
+    let std_listener = ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
+    let addr = std_listener.local_addr()?;
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(ManuallyDrop::into_inner(std_listener))?;
+    Ok((listener, addr))
+}
+
+async fn bind_listener() -> (tokio::net::TcpListener, String) {
+    if let Some(raw_fd) = std::env::var_os("WHISTLE_LISTEN_FD") {
+        #[cfg(unix)]
+        {
+            let fd = parse_listen_fd(&raw_fd).unwrap_or_else(|why| {
+                eprintln!("collie-whistle: cannot parse WHISTLE_LISTEN_FD: {why}");
+                std::process::exit(2)
+            });
+            let (listener, addr) = listener_from_fd(fd).unwrap_or_else(|e| {
+                eprintln!("collie-whistle: cannot use WHISTLE_LISTEN_FD={fd}: {e}");
+                std::process::exit(1)
+            });
+            return (listener, format!("{addr} (fd {fd})"));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = raw_fd;
+            eprintln!("collie-whistle: WHISTLE_LISTEN_FD is only supported on Unix");
+            std::process::exit(2);
+        }
+    }
+    let listen: String = env("WHISTLE_LISTEN", "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("collie-whistle: cannot listen on {listen}: {e}");
+            std::process::exit(1)
+        });
+    (listener, listen)
+}
+
 #[tokio::main]
 async fn main() {
     let d = Config::default();
-    let listen: String = env("WHISTLE_LISTEN", "127.0.0.1:8080".to_string());
     let config = Config {
         max_messages: env("WHISTLE_MAX_MESSAGES", d.max_messages),
         max_per_topic: env("WHISTLE_MAX_PER_TOPIC", d.max_per_topic),
@@ -54,12 +116,7 @@ async fn main() {
         token: token(),
         ..d
     };
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("collie-whistle: cannot listen on {listen}: {e}");
-            std::process::exit(1)
-        });
+    let (listener, listen) = bind_listener().await;
     eprintln!("collie-whistle: listening on {listen}");
     tokio::select! {
         r = collie_whistle::serve(listener, config) => {
@@ -69,6 +126,47 @@ async fn main() {
             }
         }
         _ = shutdown_signal() => {}
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::IntoRawFd;
+
+    use super::{listener_from_fd, parse_listen_fd};
+
+    #[test]
+    fn parse_listen_fd_accepts_non_negative_integers() {
+        assert_eq!(parse_listen_fd(OsStr::new("0")).unwrap(), 0);
+        assert_eq!(parse_listen_fd(OsStr::new("3")).unwrap(), 3);
+        assert_eq!(parse_listen_fd(OsStr::new("42")).unwrap(), 42);
+    }
+
+    #[test]
+    fn parse_listen_fd_rejects_invalid_values() {
+        for bad in ["", "-1", "+3", " 3", "3 ", "abc", "99999999999999999999"] {
+            assert!(
+                parse_listen_fd(OsStr::new(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert!(parse_listen_fd(OsStr::from_bytes(&[0xff])).is_err());
+    }
+
+    #[tokio::test]
+    async fn listener_from_fd_wraps_bound_socket_and_rejects_bad_fd() {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let expected_addr = std_listener.local_addr().unwrap();
+        let fd = std_listener.into_raw_fd();
+
+        let (listener, addr) = listener_from_fd(fd).unwrap();
+        assert_eq!(addr, expected_addr);
+        assert_eq!(listener.local_addr().unwrap(), expected_addr);
+        drop(listener);
+
+        assert!(listener_from_fd(i32::MAX).is_err());
     }
 }
 

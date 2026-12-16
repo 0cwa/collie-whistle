@@ -23,6 +23,7 @@ Configuration is by environment variable:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `WHISTLE_LISTEN` | `127.0.0.1:8080` | address to listen on |
+| `WHISTLE_LISTEN_FD` | unset | Unix only: inherited listening TCP socket file descriptor; overrides `WHISTLE_LISTEN` |
 | `WHISTLE_CACHE_SECONDS` | `3600` (1 h) | how long a message stays available for `since=` |
 | `WHISTLE_MAX_MESSAGES` | `10000` | messages kept in total, oldest dropped first |
 | `WHISTLE_MAX_PER_TOPIC` | `100` | messages kept per topic; a busy topic loses only its own oldest |
