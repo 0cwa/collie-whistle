@@ -43,16 +43,67 @@ fn parse_listen_fd(value: &std::ffi::OsStr) -> Result<std::os::unix::io::RawFd, 
 }
 
 #[cfg(unix)]
+fn validate_listening_tcp_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let mut sock_type: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `sock_type` is valid for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if sock_type != libc::SOCK_STREAM {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "descriptor is not a TCP stream socket",
+        ));
+    }
+
+    let mut accept_conn: libc::c_int = 0;
+    let mut accept_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `accept_conn` is valid for `accept_len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accept_conn as *mut libc::c_int).cast(),
+            &mut accept_len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if accept_conn == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "descriptor is not a listening socket",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn listener_from_fd(
     fd: std::os::unix::io::RawFd,
 ) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
     use std::mem::ManuallyDrop;
     use std::os::unix::io::FromRawFd;
 
-    // Keep the fd unowned until `local_addr()` confirms it is an open IP socket:
-    // if a caller mistakenly passes stderr (2), dropping TcpListener on error
-    // would close stderr before the error message is printed.
-    // SAFETY: The caller explicitly supplied `fd` via `WHISTLE_LISTEN_FD`.
+    // Validate socket type and listening state BEFORE taking ownership so a
+    // bad fd (stderr, a UDP socket, or a connected TCP socket) is never closed.
+    validate_listening_tcp_fd(fd)?;
+
+    // SAFETY: `validate_listening_tcp_fd` confirmed `fd` is a listening
+    // stream socket; `local_addr()` verifies it is an IP socket before we take
+    // ownership.
     let std_listener = ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
     let addr = std_listener.local_addr()?;
     std_listener.set_nonblocking(true)?;
@@ -157,6 +208,8 @@ mod tests {
 
     #[tokio::test]
     async fn listener_from_fd_wraps_bound_socket_and_rejects_bad_fd() {
+        use std::os::unix::io::AsRawFd;
+
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let expected_addr = std_listener.local_addr().unwrap();
         let fd = std_listener.into_raw_fd();
@@ -164,6 +217,17 @@ mod tests {
         let (listener, addr) = listener_from_fd(fd).unwrap();
         assert_eq!(addr, expected_addr);
         assert_eq!(listener.local_addr().unwrap(), expected_addr);
+
+        // Reject UDP socket without closing it.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(listener_from_fd(udp.as_raw_fd()).is_err());
+        assert!(udp.local_addr().is_ok());
+
+        // Reject connected (non-listening) TCP socket without closing it.
+        let client = std::net::TcpStream::connect(expected_addr).unwrap();
+        assert!(listener_from_fd(client.as_raw_fd()).is_err());
+        assert!(client.local_addr().is_ok());
+        drop(client);
         drop(listener);
 
         assert!(listener_from_fd(i32::MAX).is_err());
