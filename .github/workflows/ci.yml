@@ -19,9 +19,18 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Lint Rust code and tests
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --release --locked
-      - run: cargo test --locked
+      - name: Run unit tests (fail on zero tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(mktemp)
+          trap 'rm -f "$out"' EXIT
+          cargo test --locked | tee "$out"
+          passed=$(grep -oE '[0-9]+ passed' "$out" | awk '{s+=$1} END {print s+0}')
+          echo "Total passed unit tests: $passed"
+          test "$passed" -gt 0
       - name: Conformance suite against the built binary
         run: |
           WHISTLE_LISTEN=127.0.0.1:8080 target/release/collie-whistle &
