@@ -750,4 +750,52 @@ mod tests {
         assert_eq!(live.rxs[0].try_recv().unwrap().message, "new");
         assert!(live.rxs[0].try_recv().is_err());
     }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn property_config() -> (u64, usize) {
+        let seed = std::env::var("COLLIE_PROPERTY_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20261216);
+        let runs = std::env::var("COLLIE_PROPERTY_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+        (seed, runs)
+    }
+
+    #[test]
+    fn property_store_bounds_and_since_parse_hold_across_random_streams() {
+        let (seed, runs) = property_config();
+        let mut rng = seed;
+        let max_per_topic = 8usize;
+        let s = store(Limits {
+            max_per_topic,
+            topic_publish_rate: 100_000,
+            publish_rate: 100_000,
+            ..limits()
+        });
+        let topics = ["t0", "t1", "t2", "t3"];
+        for case in 0..runs {
+            let topic = topics[(splitmix64(&mut rng) as usize) % topics.len()];
+            let payload = format!("msg-{case}-{:08x}", splitmix64(&mut rng) as u32);
+            let _ = s.publish(topic, payload, None);
+            let got = sub(&s, &[topic], &Since::All);
+            assert!(
+                got.backlog.len() <= max_per_topic,
+                "seed={seed} case={case}: backlog {} exceeded bound {max_per_topic}",
+                got.backlog.len()
+            );
+            // Random non-keyword strings must parse to Since::Id unchanged.
+            let id = format!("id{:x}", splitmix64(&mut rng));
+            assert_eq!(Since::parse(Some(&id), false), Since::Id(id));
+        }
+    }
 }
