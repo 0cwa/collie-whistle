@@ -12,16 +12,67 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{io, sync::Arc, time::Duration};
+use std::{ffi::OsString, io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{Notify, Semaphore},
     time::{sleep, timeout},
 };
 
 const FRAME: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
+
+enum Consent {
+    Standalone,
+    Disabled,
+    Managed { path: PathBuf, expected: String },
+}
+
+impl Consent {
+    fn new(path: Option<OsString>, origin: Option<OsString>) -> Self {
+        match (path, origin) {
+            (None, None) => Self::Standalone,
+            (Some(path), Some(origin)) if !path.is_empty() => {
+                let Some(origin) = origin.to_str() else {
+                    return Self::Disabled;
+                };
+                let Ok(uri) = origin.parse::<Uri>() else {
+                    return Self::Disabled;
+                };
+                let Some(authority) = uri.authority() else {
+                    return Self::Disabled;
+                };
+                if origin != format!("https://{authority}") || authority.as_str().contains('@') {
+                    return Self::Disabled;
+                }
+                Self::Managed {
+                    path: path.into(),
+                    expected: format!("tunnel {origin}"),
+                }
+            }
+            _ => Self::Disabled,
+        }
+    }
+
+    async fn enabled(&self) -> bool {
+        match self {
+            Self::Standalone => true,
+            Self::Disabled => false,
+            Self::Managed { path, expected } => {
+                let Ok(info) = tokio::fs::symlink_metadata(path).await else {
+                    return false;
+                };
+                if !info.is_file() || info.len() != expected.len() as u64 {
+                    return false;
+                }
+                tokio::fs::read(path)
+                    .await
+                    .is_ok_and(|bytes| bytes == expected.as_bytes())
+            }
+        }
+    }
+}
 
 struct Tunnel {
     key: String,
@@ -36,8 +87,23 @@ pub fn route(key: String) -> io::Result<Router> {
     {
         return Err(io::Error::other("invalid WHISTLE_BACKUP_TUNNEL"));
     }
+    let consent = Arc::new(Consent::new(
+        std::env::var_os("WHISTLE_BACKUP_CONSENT"),
+        std::env::var_os("WHISTLE_BACKUP_ORIGIN"),
+    ));
     Ok(Router::new()
         .route("/.well-known/collie-barkup/v1", get(upgrade))
+        .route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let consent = consent.clone();
+                async move {
+                    if !consent.enabled().await {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                    Ok(next.run(request).await)
+                }
+            },
+        ))
         .with_state(Arc::new(Tunnel {
             key,
             slots: Arc::new(Semaphore::new(3)),
@@ -104,6 +170,14 @@ async fn pace(bytes: usize) {
     sleep(Duration::from_secs_f64(bytes as f64 / 1048576.0)).await;
 }
 
+// Only application bytes count as progress. Pings cannot keep a stalled
+// session alive. A single direction can stay busy for the entire transfer.
+async fn idle(activity: &Notify) -> io::Result<()> {
+    loop {
+        timeout(WAIT, activity.notified()).await?;
+    }
+}
+
 async fn relay(socket: WebSocket, key: &str) -> io::Result<()> {
     let mut backend = timeout(Duration::from_secs(3), async {
         let mut stream = TcpStream::connect("127.0.0.1:18084").await?;
@@ -113,10 +187,14 @@ async fn relay(socket: WebSocket, key: &str) -> io::Result<()> {
     .await??;
     let (mut output, mut input) = socket.split();
     let (mut reader, mut writer) = backend.split();
+    let activity = Notify::new();
     let upload = async {
-        while let Some(Ok(frame)) = timeout(WAIT, input.next()).await? {
+        while let Some(Ok(frame)) = input.next().await {
             match frame {
                 Message::Binary(data) => {
+                    if !data.is_empty() {
+                        activity.notify_one();
+                    }
                     timeout(WAIT, writer.write_all(&data)).await??;
                     pace(data.len()).await;
                 }
@@ -129,10 +207,11 @@ async fn relay(socket: WebSocket, key: &str) -> io::Result<()> {
     let download = async {
         let mut buf = vec![0; FRAME / 2];
         loop {
-            let count = timeout(WAIT, reader.read(&mut buf)).await??;
+            let count = reader.read(&mut buf).await?;
             if count == 0 {
                 break;
             }
+            activity.notify_one();
             timeout(
                 WAIT,
                 output.send(Message::Binary(buf[..count].to_vec().into())),
@@ -143,12 +222,55 @@ async fn relay(socket: WebSocket, key: &str) -> io::Result<()> {
         }
         Ok::<(), io::Error>(())
     };
-    tokio::select! {r=upload=>r,r=download=>r}
+    tokio::select! {
+        r = upload => r,
+        r = download => r,
+        r = idle(&activity) => r,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn consent_tracks_mode_without_restarting() {
+        let path = std::env::temp_dir().join(format!("whistle-mode-{}", rand::random::<u64>()));
+        let origin = OsString::from("https://backup.example:1234");
+        let file = path.clone().into_os_string();
+        assert!(Consent::new(None, None).enabled().await);
+        assert!(!Consent::new(None, Some(origin.clone())).enabled().await);
+        assert!(!Consent::new(Some(file.clone()), None).enabled().await);
+        let mode = Consent::new(Some(file), Some(origin));
+        assert!(!mode.enabled().await);
+        for (contents, allowed) in [
+            ("local", false),
+            ("tunnel https://backup.example:1234", true),
+            ("tunnel https://backup.example:1234\n", false),
+            ("tunnel https://backup.example:1235", false),
+            ("private", false),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(mode.enabled().await, allowed);
+        }
+        std::fs::remove_file(path).unwrap();
+        assert!(!mode.enabled().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_way_traffic_resets_the_session_idle_timer() {
+        let progress = Notify::new();
+        let activity = async {
+            for _ in 0..4 {
+                sleep(WAIT / 2).await;
+                progress.notify_one();
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let (error, ()) = tokio::join!(idle(&progress), activity);
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= WAIT * 3);
+    }
+
     #[test]
     fn only_explicit_lower_hex_keys_enable_the_route() {
         for key in [
