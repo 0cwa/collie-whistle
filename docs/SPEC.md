@@ -23,7 +23,13 @@ planned client.
   remain open. Configuration and accepted credentials are documented in the
   [README](../README.md#run-it).
 
-Nothing else. No attachments, accounts or web UI. A normal install must not
+- An optional binary WebSocket transport for backup clients. Only
+  `GET /.well-known/collie-barkup/v1` is eligible. It carries the phone's
+  pinned TLS connection unchanged to one authenticated local listener. The
+  backup route cannot select an upstream address, publish to topics or read
+  the message cache. It uses separate session limits.
+
+No attachments, accounts or web UI. A normal install must not
 require FoundationDB.
 
 A 2xx means the server accepted the message, not that a device received it.

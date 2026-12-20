@@ -170,7 +170,7 @@ async fn main() {
     let (listener, listen) = bind_listener().await;
     eprintln!("collie-whistle: listening on {listen}");
     tokio::select! {
-        r = collie_whistle::serve(listener, config) => {
+        r = collie_whistle::serve_with_backup(listener, config, std::env::var("WHISTLE_BACKUP_TUNNEL").ok()) => {
             if let Err(e) = r {
                 eprintln!("collie-whistle: {e}");
                 std::process::exit(1);
