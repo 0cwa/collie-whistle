@@ -53,9 +53,3 @@ from the client side.
 Hour-scale connections and behavior beyond the cache window still need acceptance.
 Keep the [conformance coverage limits](CONFORMANCE.md#not-covered) explicit;
 passing the recorded fixtures does not establish unrecorded real-client behavior.
-
-## To decide
-
-- Licence; the repository and `Cargo.toml` do not declare one.
-- Whether and when to make the repository public. Pack's pinned sidecar builds
-  currently need access to this private source.
