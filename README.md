@@ -34,6 +34,9 @@ Configuration is by environment variable:
 | `WHISTLE_MAX_SUBSCRIBERS_PER_TOPIC` | `16` | live subscribers of one topic; more get 429 |
 | `WHISTLE_MAX_CONNECTIONS` | `512` | open connections at once; more wait to be accepted. Three quarters may be live subscriptions, so publishers and `/v1/health` keep room |
 | `WHISTLE_KEEPALIVE_SECONDS` | `45` | keepalive event / WebSocket ping interval |
+| `WHISTLE_BACKUP_TUNNEL` | unset | private local handoff key for the [optional backup route](#optional-backup-route) |
+| `WHISTLE_BACKUP_CONSENT` | unset | supervisor-managed mode file, used together with the origin |
+| `WHISTLE_BACKUP_ORIGIN` | unset | canonical public HTTPS origin without a trailing slash |
 | `WHISTLE_TOKEN` | unset | token that subscribers must present (see below); unset, anyone may subscribe |
 
 A client gets 10 s to send its request header and a publisher 10 s to send its body, and a
@@ -110,3 +113,29 @@ Point a TLS reverse proxy on the host at `http://127.0.0.1:8080`. If you run
 both services in Compose, leave Whistle's port unpublished and point the TLS
 reverse proxy at `http://whistle:8080` over their shared network, using `whistle`
 as the service name.
+
+## Optional backup route
+
+Leave `WHISTLE_BACKUP_TUNNEL` unset for a push-only server. When explicitly
+enabled, the binary accepts WebSocket upgrades at
+`/.well-known/collie-barkup/v1`. The client sends binary messages of up to
+64 KiB without query parameters or an Origin header. Use a public HTTPS
+proxy supporting WebSockets. The route has no subscriber login. The backup
+server authenticates the phone inside an independent pinned TLS session.
+
+Whistle forwards only to `127.0.0.1:18084` after mutual authentication.
+The local services share 32 random bytes encoded as 64 lowercase hex
+characters, supplied privately by the supervisor. Keep this value separate
+from the push token and never include it in the QR code. Whistle limits
+backups to three concurrent connections, 1 MiB/s each way per connection,
+60 seconds without payload in either direction, 60 seconds per write and
+15 minutes per session. The client should
+resume interrupted transfers.
+
+For managed hosting set both consent variables. Whistle checks the mode
+file before every upgrade. Its entire content must equal `tunnel ` followed
+by the configured origin, with no trailing newline. If either variable is
+missing, the file is unreadable or the content differs, requests return 404.
+Omit both variables for standalone operation. When disabling backups, stop
+the local listener to close active backup streams. Whistle can remain running
+and retain its push cache.

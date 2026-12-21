@@ -11,6 +11,7 @@
 // The error side of these helpers is a ready-made HTTP response; it is only built on bad requests.
 #![allow(clippy::result_large_err)]
 
+mod backup;
 mod io;
 mod store;
 
@@ -192,9 +193,21 @@ pub fn router(config: Config) -> Router {
 /// `max_connections`; one that does not send its request header within `header_timeout`, or
 /// does not accept data for `write_timeout`, is closed.
 pub async fn serve(listener: tokio::net::TcpListener, config: Config) -> std::io::Result<()> {
+    serve_with_backup(listener, config, None).await
+}
+
+/// As `serve`, with an optional local authentication key for the opaque backup relay.
+pub async fn serve_with_backup(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    key: Option<String>,
+) -> std::io::Result<()> {
     let permits = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (header_timeout, write_timeout) = (config.header_timeout, config.write_timeout);
-    let app = router(config);
+    let mut app = router(config);
+    if let Some(key) = key {
+        app = app.merge(backup::route(key)?);
+    }
     let mut last_error: Option<std::io::ErrorKind> = None;
     loop {
         let permit = permits
