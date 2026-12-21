@@ -1,7 +1,8 @@
 # Collie Whistle
 
 A small self-hosted UnifiedPush server, compatible with ntfy clients. Part of the
-Collie suite.
+Collie suite. It runs standalone; [Collie Pack](https://github.com/0cwa/collie-pack)
+also runs it as an independent sidecar. Whistle does not depend on Pack.
 
 See [the spec](docs/SPEC.md).
 
@@ -72,20 +73,35 @@ limit is global or per topic: a determined client can still use up a limit and m
 wait or get 429. For a server reachable from the internet, also limit per client address in
 the reverse proxy or tunnel in front of it.
 
-`cargo test --locked` runs the unit and socket tests. The protocol conformance suite runs against the
-built binary (see [docs/CONFORMANCE.md](docs/CONFORMANCE.md)):
+## Development checks
+
+CI checks formatting, lint, the release build, unit and socket tests, and protocol
+conformance against the built binary (see [docs/CONFORMANCE.md](docs/CONFORMANCE.md)):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+cargo test --locked
+```
+
+Start the server separately and run the conformance suite:
 
 ```
 WHISTLE_LISTEN=127.0.0.1:8080 target/release/collie-whistle &
 conformance/run.sh http://127.0.0.1:8080
 ```
 
-`tools/android-proof/` has the script that checks a 4096-byte binary payload reaches the stock
-ntfy Android app's connector intact, including after a reconnect (needs an emulator).
+[`tools/android-proof/`](tools/android-proof/) contains `proof.sh jsonhttp|ws` to check
+that a 4096-byte binary payload reaches a test connector through the stock ntfy Android
+debug app, including after reconnect. It requires an emulator, a receiver APK,
+`DEVICE_URL` and `PUBLISH_URL`; see the script for its environment variables.
 
 ## Containers
 
-The image runs as a non-root user on Linux amd64 and arm64. It listens on
+Prebuilt `0cwa` GHCR images are not published yet. Build locally using the
+`Containerfile`; CI builds and smoke-tests local Linux amd64 and arm64 images
+without publishing them. The image runs as a non-root user. It listens on
 `0.0.0.0:8080` inside the container by default and accepts the same environment
 variables as the standalone binary.
 
@@ -114,6 +130,10 @@ both services in Compose, leave Whistle's port unpublished and point the TLS
 reverse proxy at `http://whistle:8080` over their shared network, using `whistle`
 as the service name.
 
+CI does not verify live internet TLS proxies, phone or distributor acceptance, or
+end-to-end deployment of the optional experimental backup WebSocket relay. These
+paths depend on the deployment and should be tested there.
+
 ## Optional backup route
 
 Leave `WHISTLE_BACKUP_TUNNEL` unset for a push-only server. When explicitly
@@ -139,3 +159,29 @@ missing, the file is unreadable or the content differs, requests return 404.
 Omit both variables for standalone operation. When disabling backups, stop
 the local listener to close active backup streams. Whistle can remain running
 and retain its push cache.
+
+## Collie projects
+
+- [collieim-android](https://github.com/0cwa/collieim-android) ([collie.im](https://collie.im), [F-Droid](https://repo.collie.im/))
+- [Collie-Desktop](https://github.com/0cwa/Collie-Desktop)
+- [collie-pack](https://github.com/0cwa/collie-pack)
+- [colliesocket](https://github.com/0cwa/colliesocket)
+- [collie-barkup](https://github.com/0cwa/collie-barkup)
+- [collie-howl](https://github.com/0cwa/collie-howl)
+- [Collieglot](https://github.com/0cwa/Collieglot)
+- [collie-release-engineering](https://github.com/0cwa/collie-release-engineering)
+
+## Community and contributing
+
+Join the [Matrix room](https://matrix.to/#/#collieim:worldethicaldataforum.org),
+ask in [Discussions](https://github.com/0cwa/collieim-android/discussions), or
+submit [issues and pull requests](https://github.com/0cwa/collie-whistle/issues).
+Report security issues through [private advisories](https://github.com/0cwa/collie-whistle/security/advisories/new).
+
+Whistle is an HTTP push server with no UI translations or Weblate project. Help
+translate Collie IM Android on Hosted Weblate:
+
+[![Translation status](https://hosted.weblate.org/widget/collie-im/svg-badge.svg)](https://hosted.weblate.org/engage/collie-im/?utm_source=widget)
+
+Support Collie via [Liberapay](https://liberapay.com/Collie/) or
+[GitHub Sponsors](https://github.com/sponsors/0cwa).
