@@ -19,7 +19,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
-      - run: python3 tools/image/check-pins.py
+      - name: Check image and workflow pins
+        run: |
+          /usr/bin/python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          /usr/bin/python3 tools/image/check-pins.py
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Lint Rust code and tests
@@ -56,7 +59,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Build container image
-        run: docker build --label org.opencontainers.image.source=https://github.com/0cwa/collie-whistle --provenance=false --platform ${{ matrix.platform }} -f Containerfile -t collie-whistle .
+        run: |
+          docker build --provenance=false --platform ${{ matrix.platform }} \
+            --label org.opencontainers.image.source=https://github.com/0cwa/collie-whistle \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -f Containerfile -t collie-whistle .
       - name: Smoke test container
         env:
           WHISTLE_TOKEN: ci-smoke-token
@@ -108,6 +115,8 @@ jobs:
         run: |
           docker tag collie-whistle "collie-whistle:$ARCH"
           docker save "collie-whistle:$ARCH" -o "dist/$ARCH.image.tar"
+          sha256sum collie-whistle | cut -d' ' -f1 > "dist/$ARCH.binary.sha256"
+          (cd dist && sha256sum "$ARCH.image.tar" > "$ARCH.image.tar.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
