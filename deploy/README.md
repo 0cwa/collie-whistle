@@ -104,6 +104,11 @@ Point a TLS proxy on the host at `http://127.0.0.1:8080`. Adapt the
 certificates. Forward the entire path, query and Authorization header.
 Keep buffering off for JSON and SSE streams, allow WebSocket upgrades,
 and set idle timeouts above the keepalive interval (45 seconds by default).
+
+Use a current Caddy release ([at least 2.5.0](https://github.com/caddyserver/caddy/releases/tag/v2.5.0))
+and leave [`log_credentials`](https://caddyserver.com/docs/caddyfile/options#log-credentials)
+disabled. Older versions can record `Authorization` headers even in error logs.
+
 Prefer the `Authorization` header. Access and error logs at any proxy may
 record topic names and `?auth=` credentials. Disabling access logs still
 leaves error logs to check. Limit requests per client address at the public edge.
