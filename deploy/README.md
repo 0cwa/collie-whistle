@@ -59,17 +59,26 @@ with `up -d --force-recreate` so it sees the new file.
 Use [Podman 4.7.2 or newer](https://docs.podman.io/en/v4.7.2/markdown/podman-systemd.unit.5.html)
 with systemd user services and cgroup v2. The unit shares its service name
 with the [standalone user service](../INSTALL.md#user-service). Install only
-one of them. Run as your usual user:
+one of them.
+
+The Quadlet generator uses the user manager's configuration directory.
+If only your shell sets `XDG_CONFIG_HOME`, the generator still uses
+`$HOME/.config`. Run `systemd-path` as a transient user service to pick up
+the manager's settings, then check the generated service's source file
+before starting it. Run as your usual user:
 
 ```sh
 podman build -f Containerfile -t localhost/collie-whistle:local .
 podman secret create whistle-token "$WHISTLE_TOKEN_PATH"
-quadlets="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
-mkdir -p "$quadlets"
-install -m 0644 deploy/quadlet/collie-whistle.container "$quadlets/"
-systemctl --user daemon-reload
-systemctl --user start collie-whistle.service
-systemctl --user status collie-whistle.service
+config=$(systemd-run --user --pipe --wait --quiet --collect systemd-path user-configuration) &&
+quadlets="$config/containers/systemd" &&
+mkdir -p "$quadlets" &&
+install -m 0644 deploy/quadlet/collie-whistle.container "$quadlets/" &&
+systemctl --user daemon-reload &&
+source_file=$(systemctl --user show --property=SourcePath --value collie-whistle.service) &&
+test "$source_file" -ef "$quadlets/collie-whistle.container" &&
+systemctl --user start collie-whistle.service &&
+systemctl --user status collie-whistle.service &&
 podman healthcheck run systemd-collie-whistle
 ```
 
