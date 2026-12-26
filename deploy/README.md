@@ -89,12 +89,11 @@ Use `loginctl enable-linger "$USER"` to keep it running after logout.
 
 ## Release images
 
-When a release offers a public image, skip the local build and use
-`ghcr.io/0cwa/collie-whistle:<tag>` with the actual release tag as
-`WHISTLE_IMAGE` or the Quadlet `Image=` value. For Quadlet, edit the
-installed file before reloading systemd. Maintainers should check package
-visibility on first publication and verify an anonymous pull from a clean
-client before advertising the image.
+To use the public image for Linux amd64 or arm64, skip the local build.
+For Compose, run `export WHISTLE_IMAGE=ghcr.io/0cwa/collie-whistle:v0.1.0`
+in place of the local image setting. For Quadlet, set
+`Image=ghcr.io/0cwa/collie-whistle:v0.1.0` in the installed
+`collie-whistle.container` before reloading systemd.
 
 ## Reverse proxy
 
