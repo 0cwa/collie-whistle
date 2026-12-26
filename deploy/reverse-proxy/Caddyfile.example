@@ -1,0 +1,9 @@
+# Use a current Caddy release (at least 2.5.0) and leave log_credentials disabled.
+# Older versions can record Authorization headers even in error logs.
+# Prefer Authorization. Access and error logs may record credentials in URLs.
+push.example.com {
+    # Caddy forwards WebSocket upgrades automatically.
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}

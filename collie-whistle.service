@@ -24,6 +24,8 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=true
 MemoryDenyWriteExecute=true
+# Fail closed if systemd ignores the credential directory specifier.
+ExecStartPre=/usr/bin/test -n "${WHISTLE_TOKEN_FILE}"
 ExecStart=/usr/local/bin/collie-whistle
 Restart=on-failure
 RestartSec=5

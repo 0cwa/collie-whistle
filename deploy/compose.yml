@@ -1,0 +1,21 @@
+services:
+  whistle:
+    image: ${WHISTLE_IMAGE:?Set WHISTLE_IMAGE to a local build or release image}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      WHISTLE_TOKEN_FILE: /etc/whistle-token
+    volumes:
+      - "${WHISTLE_TOKEN_PATH:?Set WHISTLE_TOKEN_PATH to the absolute path of the token file}:/etc/whistle-token:ro,Z"
+    healthcheck:
+      test: ["CMD", "/collie-whistle", "health", "--url", "http://127.0.0.1:8080/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

@@ -4,7 +4,8 @@ A small self-hosted UnifiedPush server, compatible with ntfy clients. Part of th
 Collie suite. It runs standalone; [Collie Pack](https://github.com/0cwa/collie-pack)
 also runs it as an independent sidecar. Whistle does not depend on Pack.
 
-See [the spec](docs/SPEC.md).
+See [the spec](docs/SPEC.md), [Linux installation and systemd setup](INSTALL.md)
+and [Compose, Quadlet and reverse proxies](deploy/README.md).
 
 ## Run it
 
@@ -38,7 +39,12 @@ Configuration is by environment variable:
 | `WHISTLE_BACKUP_TUNNEL` | unset | private local handoff key for the [optional backup route](#optional-backup-route) |
 | `WHISTLE_BACKUP_CONSENT` | unset | supervisor-managed mode file, used together with the origin |
 | `WHISTLE_BACKUP_ORIGIN` | unset | canonical public HTTPS origin without a trailing slash |
+| `WHISTLE_BACKUP_TUNNEL_FILE` | unset | read the handoff key from this file instead of `WHISTLE_BACKUP_TUNNEL` |
+| `WHISTLE_TOKEN_FILE` | unset | read the subscription token from this file instead of `WHISTLE_TOKEN` |
 | `WHISTLE_TOKEN` | unset | token that subscribers must present (see below); unset, anyone may subscribe |
+
+For each secret, set either the value or the file path. Setting both stops startup.
+Use a private regular file of at most 4096 bytes. One trailing newline is stripped.
 
 A client gets 10 s to send its request header and a publisher 10 s to send its body, and a
 connection that accepts no data for 60 s is closed. A
@@ -49,8 +55,8 @@ with an unknown `since=` id get everything still cached (nothing, after a restar
 bodies longer than 4096 bytes are cut to their first 4096 bytes. For UnifiedPush publishes
 (`?up=1`), invalid UTF-8—including a character cut by truncation—is stored as base64.
 
-Without `WHISTLE_TOKEN`, anyone who knows a topic name can publish to it and read it, so
-topics should stay high-entropy, as the distributors generate them. With it, subscribing
+Without either token setting, anyone who knows a topic name can publish to it and read it, so
+topics should stay high-entropy, as the distributors generate them. With a token, subscribing
 (`/json`, `/sse`, `/ws`, also with `poll=1`) needs the token, so nobody else can read your
 topics or use the server as their own push service. Publishing, discovery and `/v1/health`
 stay open: a UnifiedPush application server only gets the endpoint URL from the distributor
@@ -99,36 +105,10 @@ debug app, including after reconnect. It requires an emulator, a receiver APK,
 
 ## Containers
 
-Prebuilt `0cwa` GHCR images are not published yet. Build locally using the
-`Containerfile`; CI builds and smoke-tests local Linux amd64 and arm64 images
-without publishing them. The image runs as a non-root user. It listens on
-`0.0.0.0:8080` inside the container by default and accepts the same environment
-variables as the standalone binary.
-
-Generate a subscription token and keep it for configuring your distributors.
-
-```sh
-export WHISTLE_TOKEN=$(openssl rand -hex 32)
-```
-
-With Docker, build and run from the repository root.
-
-```sh
-docker build -f Containerfile -t collie-whistle .
-docker run --rm -e WHISTLE_TOKEN -p 127.0.0.1:8080:8080 collie-whistle
-```
-
-With rootless Podman, run these commands as your usual user.
-
-```sh
-podman build -f Containerfile -t localhost/collie-whistle .
-podman run --rm -e WHISTLE_TOKEN -p 127.0.0.1:8080:8080 localhost/collie-whistle
-```
-
-Point a TLS reverse proxy on the host at `http://127.0.0.1:8080`. If you run
-both services in Compose, leave Whistle's port unpublished and point the TLS
-reverse proxy at `http://whistle:8080` over their shared network, using `whistle`
-as the service name.
+See [the deployment guide](deploy/README.md) for local builds, file-based
+tokens, Docker Compose, rootless Podman Quadlet and TLS proxy examples.
+The image listens on `0.0.0.0:8080` inside the container and accepts the
+same settings as the standalone binary.
 
 CI does not verify live internet TLS proxies, phone or distributor acceptance, or
 end-to-end deployment of the optional experimental backup WebSocket relay. These
