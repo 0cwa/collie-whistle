@@ -162,12 +162,7 @@ verify_downloads "$release"
 id=$(jq -er .id <<<"$release")
 [[ $id =~ ^[0-9]+$ ]]
 if jq -e '.draft == true' <<<"$release"; then
-    target=$(jq -er .target_commitish <<<"$release")
-    # Older drafts may name main instead of the full commit.
-    if [[ $target == main ]]; then
-        target=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
-    fi
-    [[ $target == "$GITHUB_SHA" ]] || { echo "Draft targets a different commit" >&2; exit 1; }
+    # The existing tag identifies the commit even when the draft names a moving branch.
     check_tag
     gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false --silent
     check_ref

@@ -35,6 +35,12 @@ tags, but their protection starts only when a draft becomes public. Git tag
 rules also leave GHCR permissions unchanged. Limit package write access to
 trusted publishers to avoid concurrent changes to the image tag.
 
+Give the Release workflow exclusive control of the draft and its assets during
+verification and promotion. Keep other workflows and maintainers from editing
+them until the run finishes. GitHub handles asset reads and the request to
+publish the draft by ID as separate operations. A concurrent edit can therefore
+publish different bytes before the final check detects the change.
+
 ## Verify or retry
 
 A manual Release run builds and checks artifacts without publishing. For a
