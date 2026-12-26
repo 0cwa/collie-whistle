@@ -331,13 +331,15 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks_and_unsafe_dirs(
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
 
-    // Unsafe characters (whitespace, glob, backslash, quotes) in --config-dir fail early before creating anything.
+    // Unsafe characters (whitespace, glob, backslash, quotes) in --config-dir fail early when --systemd-user is set.
     for bad_name in ["cfg dir", "cfg*dir", "cfg\\dir", "cfg\"dir"] {
         let bad_dir = dir.path().join(bad_name);
         let out_bad = Command::new(bin())
             .arg("init")
             .arg("--config-dir")
             .arg(&bad_dir)
+            .arg("--systemd-user")
+            .env("XDG_CONFIG_HOME", &xdg)
             .output()
             .unwrap();
         assert_eq!(out_bad.status.code(), Some(2), "name={bad_name:?}");
@@ -439,7 +441,10 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks_and_unsafe_dirs(
     let fake_systemctl = fake_bin.join("systemctl");
     fs::write(
         &fake_systemctl,
-        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+        format!(
+            "#!/bin/sh\nmarker='{}'\n: > \"$marker\"\nexit 0\n",
+            marker.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -453,6 +458,11 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks_and_unsafe_dirs(
         .output()
         .unwrap();
     assert!(!out_mismatch.status.success());
+    let mismatch_stderr = String::from_utf8_lossy(&out_mismatch.stderr);
+    assert!(
+        mismatch_stderr.contains("EnvironmentFile=") && mismatch_stderr.contains("does not match"),
+        "unexpected mismatch diagnostic: {mismatch_stderr:?}"
+    );
     assert!(
         !marker.exists(),
         "systemctl must not run on EnvironmentFile mismatch"
@@ -504,6 +514,182 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks_and_unsafe_dirs(
         .unwrap();
     assert!(!out_sym_tok.status.success());
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "decoy");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_allows_spaces_without_systemd_reruns_0500_dir_and_validates_unit_type_and_show() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("init-edge");
+
+    // 1. Plain init without --systemd-user allows spaces in --config-dir.
+    let spaced_cfg = dir.path().join("cfg with spaces");
+    let out_space = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&spaced_cfg)
+        .args(["--listen", "127.0.0.1:8080"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_space.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_space.stderr)
+    );
+    let token_before = fs::read_to_string(spaced_cfg.join("token")).unwrap();
+    let env_before = fs::read_to_string(spaced_cfg.join("env")).unwrap();
+
+    // 2. Re-running init on an already-initialized 0500 owned directory succeeds without writing.
+    fs::set_permissions(&spaced_cfg, fs::Permissions::from_mode(0o500)).unwrap();
+    let out_0500 = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&spaced_cfg)
+        .output()
+        .unwrap();
+    // Restore 0700 so TempDir::drop can remove the directory cleanly.
+    let _ = fs::set_permissions(&spaced_cfg, fs::Permissions::from_mode(0o700));
+    assert_eq!(
+        out_0500.status.code(),
+        Some(0),
+        "0500 rerun failed: {}",
+        String::from_utf8_lossy(&out_0500.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(spaced_cfg.join("token")).unwrap(),
+        token_before
+    );
+    assert_eq!(
+        fs::read_to_string(spaced_cfg.join("env")).unwrap(),
+        env_before
+    );
+
+    // 3. Existing unit with Type=simple is refused on --enable before systemctl runs.
+    let xdg = dir.path().join("xdg");
+    let cfg_dir = dir.path().join("cfg");
+    let out_init = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&cfg_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out_init.status.code(), Some(0));
+    let env_path = cfg_dir.join("env");
+    let unit_dir = xdg.join("systemd/user");
+    fs::create_dir_all(&unit_dir).unwrap();
+    let unit_path = unit_dir.join("collie-whistle.service");
+    fs::write(
+        &unit_path,
+        format!(
+            "[Service]\nType=simple\nEnvironmentFile={}\nExecStart=/bin/true\n",
+            env_path.display()
+        ),
+    )
+    .unwrap();
+
+    let fake_bin = dir.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let marker = dir.path().join("systemctl-ran");
+    let fake_systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &fake_systemctl,
+        format!(
+            "#!/bin/sh\nmarker='{}'\n: > \"$marker\"\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_simple = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&cfg_dir)
+        .args(["--systemd-user", "--enable", "--no-verify"])
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", &fake_bin)
+        .output()
+        .unwrap();
+    assert!(!out_simple.status.success());
+    let simple_stderr = String::from_utf8_lossy(&out_simple.stderr);
+    assert!(
+        simple_stderr.contains("Type=\"simple\"") && simple_stderr.contains("notify"),
+        "unexpected Type=simple diagnostic: {simple_stderr:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "systemctl must not run when unit Type=simple"
+    );
+
+    // 4. Post-daemon-reload `systemctl --user show` blocks enable if effective Type/EnvironmentFiles drift.
+    fs::write(
+        &unit_path,
+        format!(
+            "[Service]\nType=notify\nEnvironmentFile={}\nExecStart=/bin/true\n",
+            env_path.display()
+        ),
+    )
+    .unwrap();
+    let enable_marker = dir.path().join("systemctl-enabled");
+    fs::write(
+        &fake_systemctl,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = \"show\" ]; then\n  printf 'Type=simple\\nEnvironmentFiles=%s (ignore_errors=no)\\n' '{}'\n  exit 0\nfi\nif [ \"$2\" = \"enable\" ]; then\n  : > '{}'\nfi\nexit 0\n",
+            env_path.display(),
+            enable_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_show_bad = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&cfg_dir)
+        .args(["--systemd-user", "--enable", "--no-verify"])
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", &fake_bin)
+        .output()
+        .unwrap();
+    assert!(!out_show_bad.status.success());
+    let show_bad_stderr = String::from_utf8_lossy(&out_show_bad.stderr);
+    assert!(
+        show_bad_stderr.contains("Type=\"simple\""),
+        "unexpected show mismatch diagnostic: {show_bad_stderr:?}"
+    );
+    assert!(
+        !enable_marker.exists(),
+        "systemctl enable must not run when systemctl show reports Type=simple"
+    );
+
+    // Matching systemctl show allows enable to proceed.
+    fs::write(
+        &fake_systemctl,
+        format!(
+            "#!/bin/sh\nif [ \"$2\" = \"show\" ]; then\n  printf 'Type=notify\\nEnvironmentFiles=%s (ignore_errors=no)\\n' '{}'\n  exit 0\nfi\nif [ \"$2\" = \"enable\" ]; then\n  : > '{}'\nfi\nexit 0\n",
+            env_path.display(),
+            enable_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_show_ok = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&cfg_dir)
+        .args(["--systemd-user", "--enable", "--no-verify"])
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", &fake_bin)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_show_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_show_ok.stderr)
+    );
+    assert!(enable_marker.exists(), "systemctl enable should have run");
 }
 
 #[cfg(unix)]

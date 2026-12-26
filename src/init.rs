@@ -1,26 +1,38 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
+#[cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use rand::RngCore;
 
+#[cfg(unix)]
 use crate::health;
+#[cfg(unix)]
 use crate::secrets::{strip_single_trailing_newline, MAX_SECRET_FILE_BYTES};
 
+#[cfg(unix)]
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+#[cfg(unix)]
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOutcome {
     Created,
     Kept,
 }
 
+#[cfg(unix)]
 impl FileOutcome {
     fn label(self) -> &'static str {
         match self {
@@ -30,6 +42,7 @@ impl FileOutcome {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExistingKind {
     Token,
@@ -37,6 +50,7 @@ enum ExistingKind {
     Unit,
 }
 
+#[cfg(unix)]
 pub fn print_usage() {
     println!(
         "\
@@ -52,6 +66,13 @@ Options:
     );
 }
 
+#[cfg(not(unix))]
+pub fn run(_args: &[OsString]) -> i32 {
+    eprintln!("collie-whistle init: init is only supported on Unix platforms");
+    1
+}
+
+#[cfg(unix)]
 pub fn run(args: &[OsString]) -> i32 {
     let mut config_dir_arg: Option<OsString> = None;
     let mut listen = DEFAULT_LISTEN.to_string();
@@ -112,7 +133,7 @@ pub fn run(args: &[OsString]) -> i32 {
         return 2;
     }
 
-    let config_dir = match resolve_config_dir(config_dir_arg.as_deref()) {
+    let config_dir = match resolve_config_dir(config_dir_arg.as_deref(), systemd_user) {
         Ok(p) => p,
         Err(why) => {
             eprintln!("collie-whistle init: {why}");
@@ -147,6 +168,7 @@ pub fn run(args: &[OsString]) -> i32 {
     }
 }
 
+#[cfg(any(unix, test))]
 fn validate_no_control_bytes(os: &OsStr, label: &str) -> Result<String, String> {
     if os.is_empty() {
         return Err(format!("{label} must not be empty"));
@@ -154,27 +176,24 @@ fn validate_no_control_bytes(os: &OsStr, label: &str) -> Result<String, String> 
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        if os
-            .as_bytes()
-            .iter()
-            .any(|&b| b == b'\n' || b == b'\r' || b == 0)
-        {
+        if os.as_bytes().iter().any(|&b| b.is_ascii_control()) {
             return Err(format!(
-                "{label} must not contain newline, carriage return, or NUL bytes"
+                "{label} must not contain NUL or control characters"
             ));
         }
     }
     let s = os
         .to_str()
         .ok_or_else(|| format!("{label} must be valid UTF-8"))?;
-    if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+    if s.chars().any(char::is_control) {
         return Err(format!(
-            "{label} must not contain newline, carriage return, or NUL bytes"
+            "{label} must not contain NUL or control characters"
         ));
     }
     Ok(s.to_string())
 }
 
+#[cfg(any(unix, test))]
 fn validate_systemd_env_path(s: &str, label: &str) -> Result<(), String> {
     if let Some(bad) = s.chars().find(|c| {
         c.is_control()
@@ -188,6 +207,7 @@ fn validate_systemd_env_path(s: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -211,6 +231,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(unix, test))]
 fn make_absolute_clean(raw: &OsStr, label: &str) -> Result<PathBuf, String> {
     let validated = validate_no_control_bytes(raw, label)?;
     let path = Path::new(&validated);
@@ -226,6 +247,7 @@ fn make_absolute_clean(raw: &OsStr, label: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+#[cfg(any(unix, test))]
 fn xdg_or_home_base() -> Result<PathBuf, String> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -242,16 +264,21 @@ fn xdg_or_home_base() -> Result<PathBuf, String> {
     Err("cannot determine config directory: set --config-dir, XDG_CONFIG_HOME, or HOME".to_string())
 }
 
-pub fn resolve_config_dir(explicit: Option<&OsStr>) -> Result<PathBuf, String> {
+#[cfg(any(unix, test))]
+pub fn resolve_config_dir(explicit: Option<&OsStr>, systemd_user: bool) -> Result<PathBuf, String> {
     match explicit {
         Some(raw) => {
             let raw_str = validate_no_control_bytes(raw, "--config-dir")?;
-            validate_systemd_env_path(&raw_str, "--config-dir")?;
+            if systemd_user {
+                validate_systemd_env_path(&raw_str, "--config-dir")?;
+            }
             let clean = make_absolute_clean(raw, "--config-dir")?;
             let clean_str = clean
                 .to_str()
                 .ok_or_else(|| "--config-dir must be valid UTF-8".to_string())?;
-            validate_systemd_env_path(clean_str, "--config-dir")?;
+            if systemd_user {
+                validate_systemd_env_path(clean_str, "--config-dir")?;
+            }
             Ok(clean)
         }
         None => {
@@ -260,12 +287,15 @@ pub fn resolve_config_dir(explicit: Option<&OsStr>) -> Result<PathBuf, String> {
             let base_str = base
                 .to_str()
                 .ok_or_else(|| "config directory must be valid UTF-8".to_string())?;
-            validate_systemd_env_path(base_str, "config directory")?;
+            if systemd_user {
+                validate_systemd_env_path(base_str, "config directory")?;
+            }
             Ok(base)
         }
     }
 }
 
+#[cfg(any(unix, test))]
 pub fn resolve_systemd_user_unit_path() -> Result<PathBuf, String> {
     let mut base = xdg_or_home_base()?;
     base.push("systemd");
@@ -439,30 +469,14 @@ mod unix_fs {
         Ok(file)
     }
 
-    fn verify_existing_file(
+    fn verify_existing_stat(
         dir: &DirHandle,
         dir_path: &Path,
         name: &str,
-        c_name: &CString,
+        st: &libc::stat,
         kind: ExistingKind,
     ) -> Result<(), String> {
         let full = dir_path.join(name);
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir.as_raw_fd()` is open, `c_name` is valid, `st` is writable.
-        if unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                c_name.as_ptr(),
-                &mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(format!(
-                "cannot inspect existing {full:?}: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(format!(
                 "refusing {full:?}: expected a regular file, not a symlink or special file"
@@ -491,6 +505,33 @@ mod unix_fs {
         Ok(())
     }
 
+    fn verify_existing_file(
+        dir: &DirHandle,
+        dir_path: &Path,
+        name: &str,
+        c_name: &CString,
+        kind: ExistingKind,
+    ) -> Result<(), String> {
+        let full = dir_path.join(name);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir.as_raw_fd()` is open, `c_name` is valid, `st` is writable.
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "cannot inspect existing {full:?}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        verify_existing_stat(dir, dir_path, name, &st, kind)
+    }
+
     pub fn create_file_if_missing_in_dir(
         dir: &DirHandle,
         dir_path: &Path,
@@ -500,13 +541,33 @@ mod unix_fs {
         kind: ExistingKind,
     ) -> Result<FileOutcome, String> {
         let final_cstr = to_cstring(OsStr::new(final_name), "file name")?;
+        let full_final = dir_path.join(final_name);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir.as_raw_fd()` is open, `final_cstr` is valid, `st` is writable.
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                final_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            verify_existing_stat(dir, dir_path, final_name, &st, kind)?;
+            return Ok(FileOutcome::Kept);
+        }
+        let stat_err = std::io::Error::last_os_error();
+        if stat_err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(format!("cannot inspect {full_final:?}: {stat_err}"));
+        }
+
         let tmp_name = format!(
             ".{final_name}.tmp.{}.{:016x}",
             std::process::id(),
             rand::random::<u64>()
         );
         let tmp_cstr = to_cstring(OsStr::new(&tmp_name), "temporary file name")?;
-        let full_final = dir_path.join(final_name);
 
         // SAFETY: `dir.as_raw_fd()` is an open directory descriptor and `tmp_cstr` is valid.
         let tmp_fd = unsafe {
@@ -514,7 +575,7 @@ mod unix_fs {
                 dir.as_raw_fd(),
                 tmp_cstr.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
+                mode as libc::c_uint,
             )
         };
         if tmp_fd < 0 {
@@ -565,47 +626,7 @@ mod unix_fs {
     }
 }
 
-#[cfg(not(unix))]
-fn create_file_if_missing_non_unix(
-    path: &Path,
-    content: &[u8],
-    kind: ExistingKind,
-) -> Result<FileOutcome, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "refusing {path:?}: expected a regular file, not a symlink or special file"
-                ));
-            }
-            if meta.len() == 0 {
-                return Err(format!("refusing existing empty file {path:?}"));
-            }
-            if kind == ExistingKind::Token {
-                let raw = fs::read_to_string(path)
-                    .map_err(|e| format!("cannot read existing token file {path:?}: {e}"))?;
-                strip_single_trailing_newline(&raw)
-                    .parse::<collie_whistle::Token>()
-                    .map_err(|why| format!("refusing existing token file {path:?}: {why}"))?;
-            }
-            Ok(FileOutcome::Kept)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|err| format!("cannot create {path:?}: {err}"))?;
-            file.write_all(content)
-                .map_err(|err| format!("cannot write {path:?}: {err}"))?;
-            file.sync_all()
-                .map_err(|err| format!("cannot sync {path:?}: {err}"))?;
-            Ok(FileOutcome::Created)
-        }
-        Err(e) => Err(format!("cannot inspect {path:?}: {e}")),
-    }
-}
-
+#[cfg(unix)]
 fn generate_hex_token_line() -> String {
     use std::fmt::Write;
     let mut bytes = [0u8; 32];
@@ -619,6 +640,7 @@ fn generate_hex_token_line() -> String {
 }
 
 /// Escapes a value for use inside double quotes in a systemd unit directive such as `ExecStart=`.
+#[cfg(any(unix, test))]
 pub fn escape_systemd_quoted(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -636,10 +658,12 @@ pub fn escape_systemd_quoted(value: &str) -> String {
 
 /// Escapes `%` specifiers for unquoted systemd path directives such as `EnvironmentFile=`.
 /// Systemd does not strip outer double quotes on `EnvironmentFile=`.
+#[cfg(any(unix, test))]
 pub fn escape_systemd_specifiers(value: &str) -> String {
     value.replace('%', "%%")
 }
 
+#[cfg(any(unix, test))]
 pub fn render_systemd_user_unit(env_path: &str, token_path: &str, exe_path: &str) -> String {
     let token_env_quoted = escape_systemd_quoted(&format!("WHISTLE_TOKEN_FILE={token_path}"));
     let env_escaped = escape_systemd_specifiers(env_path);
@@ -669,37 +693,88 @@ WantedBy=default.target
     )
 }
 
-pub fn extract_unit_env_file(unit_contents: &str) -> Option<String> {
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedServiceUnit {
+    service_type: String,
+    env_files: Vec<String>,
+}
+
+#[cfg(any(unix, test))]
+fn parse_service_unit(unit_contents: &str) -> ParsedServiceUnit {
+    let mut service_type = "simple".to_string();
+    let mut env_files = Vec::new();
+    let mut in_service = false;
+
     for raw_line in unit_contents.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if let Some(val) = line.strip_prefix("EnvironmentFile=") {
-            let val = val.trim();
-            let val = val.strip_prefix('-').unwrap_or(val).trim();
-            if !val.is_empty() {
-                return Some(val.replace("%%", "%"));
+        if line.starts_with('[') && line.ends_with(']') {
+            in_service = line == "[Service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key == "Type" {
+            service_type = if val.is_empty() {
+                "simple".to_string()
+            } else {
+                val.to_string()
+            };
+        } else if key == "EnvironmentFile" {
+            if val.is_empty() {
+                env_files.clear();
+            } else {
+                let path = val.strip_prefix('-').unwrap_or(val).trim();
+                env_files.push(path.replace("%%", "%"));
             }
         }
     }
-    None
+
+    ParsedServiceUnit {
+        service_type,
+        env_files,
+    }
 }
 
-fn verify_unit_env_file_matches(
+#[cfg(any(unix, test))]
+fn verify_unit_matches(
     unit_contents: &str,
     unit_path: &Path,
     expected_env: &Path,
 ) -> Result<(), String> {
-    let Some(unit_env_raw) = extract_unit_env_file(unit_contents) else {
+    let parsed = parse_service_unit(unit_contents);
+    if parsed.service_type != "notify" {
         return Err(format!(
-            "existing systemd user unit {unit_path:?} has no EnvironmentFile= line (expected {})",
+            "existing systemd user unit {unit_path:?} has Type={:?} (expected \"notify\")",
+            parsed.service_type
+        ));
+    }
+    if parsed.env_files.is_empty() {
+        return Err(format!(
+            "existing systemd user unit {unit_path:?} has no effective EnvironmentFile= line (expected {})",
             expected_env.display()
         ));
-    };
+    }
+    if parsed.env_files.len() != 1 {
+        return Err(format!(
+            "existing systemd user unit {unit_path:?} has multiple effective EnvironmentFile= entries ({:?}); expected a single entry matching {}",
+            parsed.env_files,
+            expected_env.display()
+        ));
+    }
+    let unit_env_raw = &parsed.env_files[0];
     let expected_canon = fs::canonicalize(expected_env)
         .map_err(|e| format!("cannot canonicalize {expected_env:?}: {e}"))?;
-    let unit_env_canon = fs::canonicalize(Path::new(&unit_env_raw)).map_err(|e| {
+    let unit_env_canon = fs::canonicalize(Path::new(unit_env_raw)).map_err(|e| {
         format!(
             "existing systemd user unit {unit_path:?} sets EnvironmentFile={unit_env_raw:?}, which cannot be resolved ({e}) and does not match {}",
             expected_canon.display()
@@ -716,6 +791,96 @@ fn verify_unit_env_file_matches(
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn parse_systemctl_environment_files(val: &str) -> Vec<String> {
+    let mut s = val.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if !s.contains("(ignore_errors=") {
+        return s.split_whitespace().map(|p| p.to_string()).collect();
+    }
+    let mut out = Vec::new();
+    while !s.is_empty() {
+        if let Some(idx) = s.find("(ignore_errors=") {
+            let path_part = s[..idx].trim();
+            let after = &s[idx..];
+            if let Some(end_paren) = after.find(')') {
+                if !path_part.is_empty() {
+                    out.push(path_part.to_string());
+                }
+                s = after[end_paren + 1..].trim_start();
+                continue;
+            }
+        }
+        out.extend(s.split_whitespace().map(|p| p.to_string()));
+        break;
+    }
+    out
+}
+
+#[cfg(any(unix, test))]
+fn verify_systemctl_show_output(stdout: &str, expected_env: &Path) -> Result<(), String> {
+    let mut service_type: Option<&str> = None;
+    let mut env_files_raw: Option<&str> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if let Some(v) = line.strip_prefix("Type=") {
+            service_type = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("EnvironmentFiles=") {
+            env_files_raw = Some(v.trim());
+        }
+    }
+
+    let Some(ty) = service_type else {
+        return Err("systemctl show did not report Type= for collie-whistle.service".to_string());
+    };
+    if ty != "notify" {
+        return Err(format!(
+            "loaded systemd user unit collie-whistle.service has effective Type={ty:?} (expected \"notify\")"
+        ));
+    }
+
+    let env_files = env_files_raw
+        .map(parse_systemctl_environment_files)
+        .unwrap_or_default();
+    if env_files.is_empty() {
+        return Err(format!(
+            "loaded systemd user unit collie-whistle.service has no effective EnvironmentFiles= (expected {})",
+            expected_env.display()
+        ));
+    }
+
+    let expected_canon = fs::canonicalize(expected_env)
+        .map_err(|e| format!("cannot canonicalize {expected_env:?}: {e}"))?;
+    let mut matched_expected = false;
+    for entry in &env_files {
+        let entry_canon = fs::canonicalize(Path::new(entry)).map_err(|e| {
+            format!(
+                "loaded systemd user unit collie-whistle.service uses EnvironmentFiles entry {entry:?}, which cannot be resolved ({e}) and does not match {}",
+                expected_canon.display()
+            )
+        })?;
+        if entry_canon != expected_canon {
+            return Err(format!(
+                "loaded systemd user unit collie-whistle.service uses conflicting EnvironmentFiles entry {entry:?} ({}), expected {}",
+                entry_canon.display(),
+                expected_canon.display()
+            ));
+        }
+        matched_expected = true;
+    }
+    if !matched_expected {
+        return Err(format!(
+            "loaded systemd user unit collie-whistle.service does not reference {}",
+            expected_canon.display()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
 pub fn read_listen_from_env(env_path: &Path, fallback: &str) -> String {
     let Ok(contents) = fs::read_to_string(env_path) else {
         return fallback.to_string();
@@ -743,6 +908,7 @@ pub fn read_listen_from_env(env_path: &Path, fallback: &str) -> String {
     fallback.to_string()
 }
 
+#[cfg(unix)]
 fn execute_init(
     config_dir: &Path,
     listen: &str,
@@ -751,7 +917,9 @@ fn execute_init(
     no_verify: bool,
 ) -> Result<(), String> {
     let config_dir_str = validate_no_control_bytes(config_dir.as_os_str(), "--config-dir")?;
-    validate_systemd_env_path(&config_dir_str, "--config-dir")?;
+    if unit_path.is_some() {
+        validate_systemd_env_path(&config_dir_str, "--config-dir")?;
+    }
 
     let token_path = config_dir.join("token");
     let token_path_str = token_path
@@ -765,7 +933,6 @@ fn execute_init(
     let token_content = generate_hex_token_line();
     let env_content = format!("WHISTLE_LISTEN={listen}\n");
 
-    #[cfg(unix)]
     let (dir_outcome, token_outcome, env_outcome, unit_outcome, existing_unit_contents) = {
         let (cfg_dir_fd, dir_outcome) = unix_fs::open_or_create_dir(config_dir, 0o700, true)?;
         let token_outcome = unix_fs::create_file_if_missing_in_dir(
@@ -826,67 +993,14 @@ fn execute_init(
         )
     };
 
-    #[cfg(not(unix))]
-    let (dir_outcome, token_outcome, env_outcome, unit_outcome, existing_unit_contents) = {
-        let dir_outcome = match fs::symlink_metadata(config_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "refusing config directory {config_dir:?}: expected a real directory"
-                    ));
-                }
-                FileOutcome::Kept
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(config_dir)
-                    .map_err(|err| format!("cannot create directory {config_dir:?}: {err}"))?;
-                FileOutcome::Created
-            }
-            Err(e) => return Err(format!("cannot inspect {config_dir:?}: {e}")),
-        };
-        let token_outcome = create_file_if_missing_non_unix(
-            &token_path,
-            token_content.as_bytes(),
-            ExistingKind::Token,
-        )?;
-        let env_outcome =
-            create_file_if_missing_non_unix(&env_path, env_content.as_bytes(), ExistingKind::Env)?;
-        let mut unit_outcome: Option<(&Path, FileOutcome)> = None;
-        let mut existing_unit_contents: Option<String> = None;
-        if let Some(unit) = unit_path {
-            if let Some(parent) = unit.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create systemd user directory {parent:?}: {e}"))?;
-            }
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("cannot determine current executable path: {e}"))?;
-            let exe_str = validate_no_control_bytes(exe.as_os_str(), "executable path")?;
-            let unit_content = render_systemd_user_unit(env_path_str, token_path_str, &exe_str);
-            let outcome =
-                create_file_if_missing_non_unix(unit, unit_content.as_bytes(), ExistingKind::Unit)?;
-            if outcome == FileOutcome::Kept && enable {
-                let s = fs::read_to_string(unit)
-                    .map_err(|e| format!("cannot read existing unit {unit:?}: {e}"))?;
-                existing_unit_contents = Some(s);
-            }
-            unit_outcome = Some((unit, outcome));
-        }
-        (
-            dir_outcome,
-            token_outcome,
-            env_outcome,
-            unit_outcome,
-            existing_unit_contents,
-        )
-    };
-
     if enable {
         if let (Some((unit, FileOutcome::Kept)), Some(unit_contents)) =
             (unit_outcome, existing_unit_contents.as_deref())
         {
-            verify_unit_env_file_matches(unit_contents, unit, &env_path)?;
+            verify_unit_matches(unit_contents, unit, &env_path)?;
         }
         run_systemctl(&["--user", "daemon-reload"])?;
+        verify_systemctl_show(&env_path)?;
         run_systemctl(&["--user", "enable", "--now", "collie-whistle.service"])?;
         run_systemctl(&["--user", "is-active", "--quiet", "collie-whistle.service"])?;
         if !no_verify {
@@ -924,6 +1038,7 @@ fn execute_init(
     Ok(())
 }
 
+#[cfg(unix)]
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let status = Command::new("systemctl")
         .args(args)
@@ -938,6 +1053,42 @@ fn run_systemctl(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn verify_systemctl_show(expected_env: &Path) -> Result<(), String> {
+    let args = [
+        "--user",
+        "show",
+        "--property=Type",
+        "--property=EnvironmentFiles",
+        "collie-whistle.service",
+    ];
+    let output = Command::new("systemctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run systemctl {}: {e}", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "systemctl {} failed with status {}",
+                args.join(" "),
+                output.status
+            )
+        } else {
+            format!(
+                "systemctl {} failed with status {}: {detail}",
+                args.join(" "),
+                output.status
+            )
+        });
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "systemctl show output is not valid UTF-8".to_string())?;
+    verify_systemctl_show_output(&stdout, expected_env)
+}
+
+#[cfg(unix)]
 fn verify_health(listen: &str) -> Result<(), String> {
     let url = health::listen_to_health_url(listen)?;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1041,10 +1192,12 @@ mod tests {
             );
         }
         assert!(validate_systemd_env_path("/tmp/100%/collie-whistle", "--config-dir").is_ok());
+        assert!(resolve_config_dir(Some(OsStr::new("/tmp/cfg dir")), false).is_ok());
+        assert!(resolve_config_dir(Some(OsStr::new("/tmp/cfg dir")), true).is_err());
     }
 
     #[test]
-    fn verify_unit_env_file_matches_detects_match_and_mismatch() {
+    fn verify_unit_matches_parses_service_type_and_env_files() {
         let dir = std::env::temp_dir().join(format!("whistle-unit-env-{}", rand::random::<u64>()));
         let dir_a = dir.join("100%a");
         let dir_b = dir.join("b");
@@ -1061,11 +1214,82 @@ mod tests {
             dir_a.join("token").to_str().unwrap(),
             "/usr/bin/collie-whistle",
         );
-        assert!(verify_unit_env_file_matches(&unit_a, &unit_path, &env_a).is_ok());
-        assert!(verify_unit_env_file_matches(&unit_a, &unit_path, &env_b).is_err());
-        assert!(
-            verify_unit_env_file_matches("[Service]\nType=notify\n", &unit_path, &env_a).is_err()
+        assert!(verify_unit_matches(&unit_a, &unit_path, &env_a).is_ok());
+        assert!(verify_unit_matches(&unit_a, &unit_path, &env_b).is_err());
+
+        // Missing EnvironmentFile=
+        assert!(verify_unit_matches("[Service]\nType=notify\n", &unit_path, &env_a).is_err());
+
+        // Omitted Type= defaults to simple and must be rejected.
+        let omitted_type = format!(
+            "[Service]\nEnvironmentFile={}\n",
+            escape_systemd_specifiers(env_a.to_str().unwrap())
         );
+        assert!(verify_unit_matches(&omitted_type, &unit_path, &env_a).is_err());
+
+        // Last Type= wins; Type=simple after Type=notify is rejected.
+        let overridden_simple = format!(
+            "[Service]\nType=notify\nType=simple\nEnvironmentFile={}\n",
+            escape_systemd_specifiers(env_a.to_str().unwrap())
+        );
+        assert!(verify_unit_matches(&overridden_simple, &unit_path, &env_a).is_err());
+
+        // Empty EnvironmentFile= resets earlier entries; leading '-' stripped before '%%' -> '%'.
+        let reset_and_dash = format!(
+            "[Unit]\nType=simple\nEnvironmentFile={}\n[Service]\nType=simple\nType=notify\nEnvironmentFile={}\nEnvironmentFile=\nEnvironmentFile=-{}\n",
+            env_b.display(),
+            env_b.display(),
+            escape_systemd_specifiers(env_a.to_str().unwrap())
+        );
+        assert!(verify_unit_matches(&reset_and_dash, &unit_path, &env_a).is_ok());
+
+        // Multiple effective EnvironmentFile= entries rejected.
+        let multiple = format!(
+            "[Service]\nType=notify\nEnvironmentFile={}\nEnvironmentFile={}\n",
+            escape_systemd_specifiers(env_a.to_str().unwrap()),
+            env_b.display()
+        );
+        assert!(verify_unit_matches(&multiple, &unit_path, &env_a).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_systemctl_show_output_checks_type_and_env_files() {
+        let dir = std::env::temp_dir().join(format!("whistle-show-{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let env_a = dir.join("env_a");
+        let env_b = dir.join("env_b");
+        fs::write(&env_a, "WHISTLE_LISTEN=127.0.0.1:8080\n").unwrap();
+        fs::write(&env_b, "WHISTLE_LISTEN=127.0.0.1:8081\n").unwrap();
+
+        let ok_out = format!(
+            "Type=notify\nEnvironmentFiles={} (ignore_errors=no)\n",
+            env_a.display()
+        );
+        assert!(verify_systemctl_show_output(&ok_out, &env_a).is_ok());
+
+        // Stub format without (ignore_errors=...) also works.
+        let stub_out = format!("Type=notify\nEnvironmentFiles={}\n", env_a.display());
+        assert!(verify_systemctl_show_output(&stub_out, &env_a).is_ok());
+
+        // Conflicting second env file is rejected.
+        let conflict_out = format!(
+            "Type=notify\nEnvironmentFiles={} (ignore_errors=no) {} (ignore_errors=yes)\n",
+            env_a.display(),
+            env_b.display()
+        );
+        assert!(verify_systemctl_show_output(&conflict_out, &env_a).is_err());
+
+        // Type=simple is rejected.
+        let wrong_type = format!(
+            "Type=simple\nEnvironmentFiles={} (ignore_errors=no)\n",
+            env_a.display()
+        );
+        assert!(verify_systemctl_show_output(&wrong_type, &env_a).is_err());
+
+        // Empty EnvironmentFiles= is rejected.
+        assert!(verify_systemctl_show_output("Type=notify\nEnvironmentFiles=\n", &env_a).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
