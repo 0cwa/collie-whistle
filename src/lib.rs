@@ -202,12 +202,24 @@ pub async fn serve_with_backup(
     config: Config,
     key: Option<String>,
 ) -> std::io::Result<()> {
+    serve_with_backup_on_ready(listener, config, key, || ()).await
+}
+
+/// As `serve_with_backup`, invoking `on_ready` once routes and backup configuration are ready
+/// and immediately before entering the accept loop.
+pub async fn serve_with_backup_on_ready(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    key: Option<String>,
+    on_ready: impl FnOnce(),
+) -> std::io::Result<()> {
     let permits = Arc::new(Semaphore::new(config.max_connections.max(1)));
     let (header_timeout, write_timeout) = (config.header_timeout, config.write_timeout);
     let mut app = router(config);
     if let Some(key) = key {
         app = app.merge(backup::route(key)?);
     }
+    on_ready();
     let mut last_error: Option<std::io::ErrorKind> = None;
     loop {
         let permit = permits

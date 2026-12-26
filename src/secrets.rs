@@ -14,22 +14,25 @@ pub fn strip_single_trailing_newline(s: &str) -> &str {
     }
 }
 
+fn open_secret_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Open non-blocking so opening a FIFO cannot block before the `fstat` regular-file check.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
 fn read_secret_file(var_name: &str, path_os: &OsStr) -> Result<String, String> {
     if path_os.is_empty() {
         return Err(format!("cannot use {var_name}: path is empty"));
     }
     let path = Path::new(path_os);
-    // `metadata` follows symlinks (supporting systemd LoadCredential / container mounts)
-    // while rejecting directories, FIFOs, and sockets before opening.
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {var_name} ({path:?}): {e}"))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "cannot use {var_name} ({path:?}): not a regular file"
-        ));
-    }
     let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot open {var_name} ({path:?}): {e}"))?;
+        open_secret_file(path).map_err(|e| format!("cannot open {var_name} ({path:?}): {e}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|e| format!("cannot stat {var_name} ({path:?}): {e}"))?;
@@ -174,5 +177,15 @@ mod tests {
         std::fs::write(&bin_path, [0xff, 0xfe]).unwrap();
         let err = read_secret_file("WHISTLE_TOKEN_FILE", bin_path.as_os_str()).unwrap_err();
         assert!(err.contains("UTF-8"), "{err}");
+
+        // FIFO is rejected without blocking.
+        #[cfg(unix)]
+        {
+            let fifo_path = dir.0.join("fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let err = read_secret_file("WHISTLE_TOKEN_FILE", fifo_path.as_os_str()).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
     }
 }

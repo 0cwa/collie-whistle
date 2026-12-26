@@ -109,13 +109,15 @@ pub fn run(args: &[OsString]) -> i32 {
         }
     };
 
-    match rt.block_on(probe_target(&target, Duration::from_secs(timeout_secs))) {
+    let code = match rt.block_on(probe_target(&target, Duration::from_secs(timeout_secs))) {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("collie-whistle health: {why}");
             1
         }
-    }
+    };
+    rt.shutdown_background();
+    code
 }
 
 fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
@@ -455,14 +457,17 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
             }
             return Err("incomplete chunked trailer".to_string());
         }
-        if data.len() < size + 2 {
+        let Some(total) = size.checked_add(2) else {
+            return Err("chunk size overflow".to_string());
+        };
+        if data.len() < total {
             return Err("truncated chunk data".to_string());
         }
         out.extend_from_slice(&data[..size]);
-        if &data[size..size + 2] != b"\r\n" {
+        if &data[size..total] != b"\r\n" {
             return Err("missing CRLF after chunk".to_string());
         }
-        data = &data[size + 2..];
+        data = &data[total..];
     }
 }
 
@@ -520,5 +525,8 @@ mod tests {
 
         let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 16\r\n\r\n{\"healthy\":true}";
         assert!(parse_health_response(not_found).is_err());
+
+        let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(parse_health_response(overflow).is_err());
     }
 }

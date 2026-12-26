@@ -252,7 +252,7 @@ async fn serve_async() {
     let (listener, listen) = bind_listener().await;
     eprintln!("collie-whistle: listening on {listen}");
     tokio::select! {
-        r = collie_whistle::serve_with_backup(listener, config, backup) => {
+        r = collie_whistle::serve_with_backup_on_ready(listener, config, backup, notify_ready) => {
             if let Err(e) = r {
                 eprintln!("collie-whistle: {e}");
                 std::process::exit(1);
@@ -261,6 +261,53 @@ async fn serve_async() {
         _ = shutdown_signal() => {}
     }
 }
+
+#[cfg(unix)]
+fn notify_ready() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let Some(socket_os) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    if socket_os.is_empty() {
+        return;
+    }
+    let sock = match UnixDatagram::unbound() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("collie-whistle: warning: cannot create notify socket: {e}");
+            return;
+        }
+    };
+    let bytes = socket_os.as_bytes();
+    let res = if let Some(abstract_name) = bytes.strip_prefix(b"@") {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            match std::os::unix::net::SocketAddr::from_abstract_name(abstract_name) {
+                Ok(addr) => sock.send_to_addr(b"READY=1\n", &addr),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = abstract_name;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract unix sockets are only supported on Linux",
+            ))
+        }
+    } else {
+        sock.send_to(b"READY=1\n", std::path::Path::new(&socket_os))
+    };
+    if let Err(e) = res {
+        eprintln!("collie-whistle: warning: cannot send READY=1 to NOTIFY_SOCKET: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn notify_ready() {}
 
 #[cfg(all(test, unix))]
 mod tests {

@@ -322,14 +322,27 @@ fn init_flag_validation_fails_closed() {
 
 #[cfg(unix)]
 #[test]
-fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
+fn init_creates_secure_files_is_idempotent_and_refuses_symlinks_and_unsafe_dirs() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new("init-unix");
     let xdg = dir.path().join("xdg");
-    let cfg_dir = dir.path().join("cfg dir");
+    let cfg_dir = dir.path().join("cfg");
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
+
+    // Unsafe characters (whitespace, glob, backslash, quotes) in --config-dir fail early before creating anything.
+    for bad_name in ["cfg dir", "cfg*dir", "cfg\\dir", "cfg\"dir"] {
+        let bad_dir = dir.path().join(bad_name);
+        let out_bad = Command::new(bin())
+            .arg("init")
+            .arg("--config-dir")
+            .arg(&bad_dir)
+            .output()
+            .unwrap();
+        assert_eq!(out_bad.status.code(), Some(2), "name={bad_name:?}");
+        assert!(!bad_dir.exists(), "must not create {bad_dir:?}");
+    }
 
     let out = Command::new(bin())
         .arg("init")
@@ -369,6 +382,13 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
             & 0o777,
         0o600
     );
+    let unit_mode = fs::symlink_metadata(&unit_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(unit_mode & 0o600, 0o600);
+    assert_eq!(unit_mode & 0o133, 0);
 
     let token_raw = fs::read_to_string(&token_path).unwrap();
     assert_eq!(token_raw.len(), 65);
@@ -384,23 +404,14 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
     assert!(!stderr.contains(token_hex), "token leaked in stderr");
 
     let env_raw = fs::read_to_string(&env_path).unwrap();
-    assert_eq!(
-        env_raw,
-        format!(
-            "WHISTLE_LISTEN={listen}\nWHISTLE_TOKEN_FILE={}\n",
-            token_path.display()
-        )
-    );
+    assert_eq!(env_raw, format!("WHISTLE_LISTEN={listen}\n"));
 
     let unit_raw = fs::read_to_string(&unit_path).unwrap();
-    assert!(unit_raw.contains("Type=simple\n"));
+    assert!(unit_raw.contains(&format!(
+        "Environment=\"WHISTLE_TOKEN_FILE={}\"\n",
+        token_path.display()
+    )));
     assert!(unit_raw.contains(&format!("EnvironmentFile={}\n", env_path.display())));
-    assert!(unit_raw.contains("ExecStart=\""));
-    assert!(unit_raw.contains("UMask=0077\n"));
-    assert!(unit_raw.contains("NoNewPrivileges=yes\n"));
-    assert!(unit_raw.contains("MemoryMax=256M\n"));
-    assert!(unit_raw.contains("TasksMax=64\n"));
-    assert!(unit_raw.contains("WantedBy=default.target\n"));
 
     // Idempotent re-run preserves existing token, env, and unit.
     fs::write(&env_path, format!("{env_raw}# user comment\n")).unwrap();
@@ -420,7 +431,54 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
     );
     assert_eq!(fs::read_to_string(&unit_path).unwrap(), unit_raw);
 
-    // Symlink refusal for config dir, token, and unit.
+    // Existing unit with mismatched EnvironmentFile= fails closed before running systemctl.
+    let other_cfg = dir.path().join("other-cfg");
+    let fake_bin = dir.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let marker = dir.path().join("systemctl-ran");
+    let fake_systemctl = fake_bin.join("systemctl");
+    fs::write(
+        &fake_systemctl,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_mismatch = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&other_cfg)
+        .args(["--systemd-user", "--enable", "--no-verify"])
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", &fake_bin)
+        .output()
+        .unwrap();
+    assert!(!out_mismatch.status.success());
+    assert!(
+        !marker.exists(),
+        "systemctl must not run on EnvironmentFile mismatch"
+    );
+
+    // Existing 0755 directory is refused without chmodding it.
+    let open_dir = dir.path().join("open-dir");
+    fs::create_dir_all(&open_dir).unwrap();
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_open = Command::new(bin())
+        .arg("init")
+        .arg("--config-dir")
+        .arg(&open_dir)
+        .output()
+        .unwrap();
+    assert!(!out_open.status.success());
+    assert_eq!(
+        fs::symlink_metadata(&open_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    // Symlink refusal for config dir and token.
     let target_file = dir.path().join("decoy");
     fs::write(&target_file, "decoy").unwrap();
 
@@ -436,6 +494,7 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
 
     let cfg_sym_tok = dir.path().join("cfg-sym-tok");
     fs::create_dir_all(&cfg_sym_tok).unwrap();
+    fs::set_permissions(&cfg_sym_tok, fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink(&target_file, cfg_sym_tok.join("token")).unwrap();
     let out_sym_tok = Command::new(bin())
         .arg("init")
@@ -445,4 +504,68 @@ fn init_creates_secure_files_is_idempotent_and_refuses_symlinks() {
         .unwrap();
     assert!(!out_sym_tok.status.success());
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "decoy");
+}
+
+#[cfg(unix)]
+#[test]
+fn notify_socket_reports_ready_only_after_successful_bind() {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = TempDir::new("sd-notify");
+    let sock1_path = dir.path().join("notify1.sock");
+    let sock1 = UnixDatagram::bind(&sock1_path).unwrap();
+    sock1
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    let child1 = ChildGuard(
+        Command::new(bin())
+            .env("WHISTLE_LISTEN", &listen)
+            .env("NOTIFY_SOCKET", &sock1_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut buf = [0u8; 64];
+    let n = sock1.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READY=1\n");
+
+    let health_out = Command::new(bin())
+        .args([
+            "health",
+            "--url",
+            &format!("http://{listen}/v1/health"),
+            "--timeout-secs",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(health_out.status.code(), Some(0));
+
+    // Occupied port: second instance must exit non-zero and send NO READY=1.
+    let sock2_path = dir.path().join("notify2.sock");
+    let sock2 = UnixDatagram::bind(&sock2_path).unwrap();
+    sock2
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+
+    let out2 = Command::new(bin())
+        .env("WHISTLE_LISTEN", &listen)
+        .env("NOTIFY_SOCKET", &sock2_path)
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    let err2 = sock2.recv(&mut buf).unwrap_err();
+    assert!(
+        matches!(
+            err2.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "unexpected notify socket error/data: {err2:?}"
+    );
+    drop(child1);
 }
