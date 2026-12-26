@@ -5,7 +5,7 @@ COPY src/ src/
 RUN cargo build --release --locked
 
 FROM scratch
-COPY --from=build /build/target/release/collie-whistle /collie-whistle
+COPY --chmod=0755 --from=build /build/target/release/collie-whistle /collie-whistle
 ENV WHISTLE_LISTEN=0.0.0.0:8080
 USER 65532:65532
 EXPOSE 8080

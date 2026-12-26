@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  # Manual runs exercise the same tests and upload artifacts without publishing.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == '0cwa/collie-whistle'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/0cwa/collie-whistle
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - name: Push the tested images and verify both entries in the published index
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          declare -A digests
+          for arch in amd64 arm64; do
+            docker load -i "$arch.image.tar"
+            local_image="collie-whistle:$arch"
+            test "$(docker inspect --format '{{.Os}}/{{.Architecture}}' "$local_image")" = "linux/$arch"
+            stage="$IMAGE:stage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "$local_image" "$stage"
+            docker push --platform "linux/$arch" "$stage" | tee push.log
+            digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            digests[$arch]=$digest
+          done
+
+          ref="$IMAGE:$GITHUB_REF_NAME"
+          docker buildx imagetools create -t "$ref" \
+            "$IMAGE@${digests[amd64]}" "$IMAGE@${digests[arm64]}"
+          docker buildx imagetools inspect --raw "$ref" |
+            jq -e --arg amd "${digests[amd64]}" --arg arm "${digests[arm64]}" '
+              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd], ["linux", "arm64", $arm]]'
+
+  release:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - name: Check both archives and publish the existing tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          archives=("collie-whistle-$tag-linux-"{amd64,arm64}.tar.gz)
+          sha256sum "${archives[@]}" > SHA256SUMS
+          cat "${archives[@]/%/.sha256}" | cmp - SHA256SUMS
+          flags=()
+          if [[ $tag == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" --verify-tag "${flags[@]}" \
+            --title "Collie Whistle $tag" \
+            --notes "Static Linux binaries for amd64 and arm64. Verify downloads against SHA256SUMS. Container image: ghcr.io/0cwa/collie-whistle:$tag" \
+            "${archives[@]}" SHA256SUMS
