@@ -15,10 +15,10 @@ sudo install -m 0755 target/release/collie-whistle /usr/local/bin/collie-whistle
 
 ## Alternatively, use a release archive
 
-When a [GitHub release](https://github.com/0cwa/collie-whistle/releases)
-provides Linux archives, download the archive for your CPU and `SHA256SUMS`
-from that same trusted release into an empty directory. Use `amd64` for
-x86-64 or `arm64` for AArch64. Set the tag and architecture below to match.
+Download the Linux archive for your CPU and `SHA256SUMS` from the
+[v0.1.0 release](https://github.com/0cwa/collie-whistle/releases/tag/v0.1.0)
+into an empty directory. Use `amd64` for x86-64 or `arm64` for AArch64.
+Set the tag and architecture below to match.
 The checksum detects corruption, so check the source of the checksum too.
 
 ```sh
