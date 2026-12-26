@@ -1,0 +1,26 @@
+# Include in the http block. Replace the domain and certificate paths.
+map $http_upgrade $whistle_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name push.example.com;
+    ssl_certificate /etc/letsencrypt/live/push.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/push.example.com/privkey.pem;
+
+    # URLs may include topic names and subscriber credentials.
+    access_log off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $whistle_connection;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 120s;
+    }
+}

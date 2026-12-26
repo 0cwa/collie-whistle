@@ -1,0 +1,25 @@
+[Unit]
+Description=Collie Whistle UnifiedPush server
+
+[Container]
+Image=localhost/collie-whistle:local
+User=65532:65532
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+PublishPort=127.0.0.1:8080:8080
+Secret=whistle-token,type=mount,uid=65532,gid=65532,mode=0400
+Environment=WHISTLE_TOKEN_FILE=/run/secrets/whistle-token
+HealthCmd=["/collie-whistle","health","--url","http://127.0.0.1:8080/v1/health"]
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=3
+
+[Service]
+Restart=on-failure
+RestartSec=5
+MemoryMax=256M
+CPUQuota=100%
+
+[Install]
+WantedBy=default.target
