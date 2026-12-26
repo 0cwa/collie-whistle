@@ -1,0 +1,33 @@
+[Unit]
+Description=Collie Whistle UnifiedPush server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=collie-whistle
+Group=collie-whistle
+ConfigurationDirectory=collie-whistle
+ConfigurationDirectoryMode=0700
+LoadCredential=token:/etc/collie-whistle/token
+Environment=WHISTLE_TOKEN_FILE=%d/token
+EnvironmentFile=-/etc/collie-whistle/env
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ExecStart=/usr/local/bin/collie-whistle
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
