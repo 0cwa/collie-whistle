@@ -284,6 +284,9 @@ fn notify_ready() {
     let res = if let Some(abstract_name) = bytes.strip_prefix(b"@") {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
+            #[cfg(target_os = "android")]
+            use std::os::android::net::SocketAddrExt;
+            #[cfg(target_os = "linux")]
             use std::os::linux::net::SocketAddrExt;
             match std::os::unix::net::SocketAddr::from_abstract_name(abstract_name) {
                 Ok(addr) => sock.send_to_addr(b"READY=1\n", &addr),
