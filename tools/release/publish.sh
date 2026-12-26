@@ -12,20 +12,26 @@ trap 'rm -rf "$work"' EXIT
 export DOCKER_CONFIG=$work/docker
 mkdir "$DOCKER_CONFIG"
 
-check_tag() {
+check_ref() {
     # Git advertises both the object and the peeled commit for annotated tags.
-    local refs commit base
+    local refs commit
     refs=$(git ls-remote --exit-code "https://github.com/$GH_REPO.git" "refs/tags/$tag" "refs/tags/$tag^{}")
     commit=$(awk -v ref="refs/tags/$tag" '
         $2 == ref {sha=$1}
         $2 == ref "^{}" {peeled=$1}
         END {if (sha) print peeled ? peeled : sha}
     ' <<<"$refs")
-    base=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq .merge_base_commit.sha)
-    if [[ $commit != "$GITHUB_SHA" || $base != "$GITHUB_SHA" ]]; then
-        echo "Refusing release: tag changed or tested commit is outside main" >&2
+    if [[ $commit != "$GITHUB_SHA" ]]; then
+        echo "Refusing release: tag changed" >&2
         exit 1
     fi
+}
+
+check_tag() {
+    local base
+    base=$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq .merge_base_commit.sha)
+    [[ $base == "$GITHUB_SHA" ]] || { echo "Tested commit is outside main" >&2; exit 1; }
+    check_ref
 }
 
 archives=("collie-whistle-$tag-linux-"{amd64,arm64}.tar.gz)
@@ -36,23 +42,30 @@ for arch in amd64 arm64; do
     tar -xOzf "$bundle.tar.gz" "$bundle/collie-whistle" | sha256sum | cut -d' ' -f1 | cmp - "$arch.binary.sha256"
 done
 
+# The by-tag endpoint excludes drafts. Resolve exactly one release ID so a
+# retry can promote a complete draft without editing a different release.
+find_release() {
+    gh api --paginate "repos/$GH_REPO/releases" |
+        jq -s --arg tag "$tag" '
+            [.[][] | select(.tag_name == $tag)] |
+            if length > 1 then error("multiple releases for tag") else .[0] end'
+}
+
 verify_downloads() {
-    local dir file
+    local metadata=$1 dir file asset
     dir=$(mktemp -d "$work/download.XXXXXX")
-    gh release download "$tag" --dir "$dir"
+    jq -e --arg tag "$tag" '.tag_name == $tag and (.assets | length) == 3' <<<"$metadata"
     for file in SHA256SUMS "${archives[@]}"; do
+        asset=$(jq -er --arg file "$file" '
+            .assets[] | select(.name == $file and .state == "uploaded") | .id' <<<"$metadata")
+        [[ $asset =~ ^[0-9]+$ ]]
+        gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$asset" > "$dir/$file"
         cmp "$file" "$dir/$file"
     done
     (cd "$dir" && sha256sum -c SHA256SUMS)
 }
 
 check_tag
-tags=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
-existing=false
-if grep -Fxq "$tag" <<<"$tags"; then
-    verify_downloads
-    existing=true
-fi
 
 declare -A digests
 check_index() {
@@ -70,6 +83,10 @@ verify_binary() {
 }
 
 if [[ $1 == image ]]; then
+    release=$(find_release)
+    if [[ $release != null ]]; then
+        verify_downloads "$release"
+    fi
     echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
     for arch in amd64 arm64; do
         sha256sum "$arch.image.tar" | cmp - "$arch.image.tar.sha256"
@@ -106,6 +123,7 @@ if [[ $1 == image ]]; then
             ;;
         *) echo "Cannot verify $ref (HTTP $status)" >&2; exit 1 ;;
     esac
+    check_ref
     docker buildx imagetools inspect --raw "$ref" | check_index
     exit 0
 fi
@@ -127,13 +145,37 @@ for arch in amd64 arm64; do
     verify_binary anonymous "$arch" "$source"
 done
 
-check_tag
-if [[ $existing == false ]]; then
+release=$(find_release)
+if [[ $release == null ]]; then
+    check_tag
     flags=()
     if [[ $tag == *-* ]]; then flags+=(--prerelease); fi
-    gh release create "$tag" --verify-tag "${flags[@]}" \
+    gh release create "$tag" --draft --verify-tag --target "$GITHUB_SHA" "${flags[@]}" \
         --title "Collie Whistle $tag" \
         --notes "Static Linux binaries for amd64 and arm64. Verify downloads against SHA256SUMS. Container image: $ref" \
         "${archives[@]}" SHA256SUMS
-    verify_downloads
+    release=$(find_release)
+    jq -e '.draft == true' <<<"$release"
 fi
+verify_downloads "$release"
+
+id=$(jq -er .id <<<"$release")
+[[ $id =~ ^[0-9]+$ ]]
+if jq -e '.draft == true' <<<"$release"; then
+    target=$(jq -er .target_commitish <<<"$release")
+    # Older drafts may name main instead of the full commit.
+    if [[ $target == main ]]; then
+        target=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+    fi
+    [[ $target == "$GITHUB_SHA" ]] || { echo "Draft targets a different commit" >&2; exit 1; }
+    check_tag
+    gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false --silent
+    check_ref
+fi
+
+# A successful write or an authenticated draft download does not prove that
+# the release is public. Recheck the same ID and assets after promotion.
+published=$(curl -qfsSL "https://api.github.com/repos/$GH_REPO/releases/tags/$tag")
+jq -e --argjson id "$id" '.id == $id and .draft == false and .published_at != null' <<<"$published"
+verify_downloads "$published"
+check_ref
