@@ -53,15 +53,18 @@ for later changes. To keep the service running after logout, use
 
 ## System service
 
-Use a dedicated account. On a fresh host with systemd credential support,
-run from the repository root or the extracted archive directory:
+The supplied unit requires systemd 251 or newer for the `%d` credential
+directory. The first command checks the running system manager. If the
+check fails, use the user service above. On a fresh host, run from the
+repository root or the extracted archive directory:
 
 ```sh
-sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin collie-whistle
-sudo /usr/local/bin/collie-whistle init --config-dir /etc/collie-whistle
-sudo install -m 0644 collie-whistle.service /etc/systemd/system/collie-whistle.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now collie-whistle.service
+systemctl show --property=Version --value | awk 'END { exit !($1 + 0 >= 251) }' &&
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin collie-whistle &&
+sudo /usr/local/bin/collie-whistle init --config-dir /etc/collie-whistle &&
+sudo install -m 0644 collie-whistle.service /etc/systemd/system/collie-whistle.service &&
+sudo systemctl daemon-reload &&
+sudo systemctl enable --now collie-whistle.service &&
 systemctl status collie-whistle.service
 ```
 
@@ -72,10 +75,13 @@ out of that file. The unit sets `WHISTLE_TOKEN_FILE` for you.
 ## Check the server
 
 ```sh
-collie-whistle health --url http://127.0.0.1:8080/v1/health
+collie-whistle health --url http://127.0.0.1:8080/v1/health &&
+test "$(curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/upcheck/json?poll=1')" = 403
 ```
 
-Adjust the port if necessary. Configure your distributor with the contents
+Adjust the port if necessary. Both checks must pass before exposing the
+server. An anonymous subscription must return HTTP 403.
+Configure your distributor with the contents
 of the private token file as described in the [README](README.md#run-it).
 The binary alone does not read the generated files automatically. Outside
 systemd, pass `WHISTLE_TOKEN_FILE` and any other settings explicitly.

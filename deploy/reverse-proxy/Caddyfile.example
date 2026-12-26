@@ -1,3 +1,4 @@
+# Prefer Authorization. Access and error logs may record credentials in URLs.
 push.example.com {
     # Caddy forwards WebSocket upgrades automatically.
     reverse_proxy 127.0.0.1:8080 {

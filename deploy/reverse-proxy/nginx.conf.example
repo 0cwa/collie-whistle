@@ -1,3 +1,4 @@
+# Prefer Authorization. Access and error logs may record credentials in URLs.
 # Include in the http block. Replace the domain and certificate paths.
 map $http_upgrade $whistle_connection {
     default upgrade;
