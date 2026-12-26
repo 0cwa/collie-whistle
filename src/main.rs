@@ -1,6 +1,27 @@
+mod health;
+mod init;
+mod secrets;
+
+use std::ffi::OsString;
 use std::time::Duration;
 
 use collie_whistle::Config;
+
+fn print_usage() {
+    println!(
+        "\
+Usage: collie-whistle [COMMAND]
+
+Commands:
+  serve     Run the UnifiedPush server (default)
+  health    Probe the HTTP /v1/health endpoint
+  init      Initialize config directory, token, env, and optional systemd user unit
+
+Options:
+  -h, --help       Print help
+  -V, --version    Print version"
+    );
+}
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     match std::env::var(name) {
@@ -12,20 +33,20 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     }
 }
 
-/// Reads `WHISTLE_TOKEN`. Unlike [`env`], an error never prints the value.
+/// Reads `WHISTLE_TOKEN` or `WHISTLE_TOKEN_FILE`. Unlike [`env`], an error never prints the value.
 fn token() -> Option<collie_whistle::Token> {
-    let v = std::env::var_os("WHISTLE_TOKEN")?;
-    match v.to_str().map(str::parse) {
-        Some(Ok(t)) => Some(t),
-        Some(Err(why)) => {
-            eprintln!("collie-whistle: cannot use WHISTLE_TOKEN: {why}");
-            std::process::exit(2)
-        }
-        None => {
-            eprintln!("collie-whistle: cannot use WHISTLE_TOKEN: it is not valid UTF-8");
-            std::process::exit(2)
-        }
-    }
+    secrets::load_token().unwrap_or_else(|why| {
+        eprintln!("collie-whistle: {why}");
+        std::process::exit(2)
+    })
+}
+
+/// Reads `WHISTLE_BACKUP_TUNNEL` or `WHISTLE_BACKUP_TUNNEL_FILE`. Never prints the secret value.
+fn backup_tunnel() -> Option<String> {
+    secrets::load_backup_tunnel().unwrap_or_else(|why| {
+        eprintln!("collie-whistle: {why}");
+        std::process::exit(2)
+    })
 }
 
 #[cfg(unix)]
@@ -142,8 +163,68 @@ async fn bind_listener() -> (tokio::net::TcpListener, String) {
     (listener, listen)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.is_empty() {
+        serve_main();
+        return;
+    }
+
+    let Some(cmd) = args[0].to_str() else {
+        eprintln!("collie-whistle: command is not valid UTF-8");
+        std::process::exit(2);
+    };
+
+    match cmd {
+        "-h" | "--help" => {
+            print_usage();
+        }
+        "-V" | "--version" => {
+            println!("collie-whistle {}", env!("CARGO_PKG_VERSION"));
+        }
+        "serve" => {
+            if args.len() > 1 {
+                match args[1].to_str() {
+                    Some("-h" | "--help") if args.len() == 2 => print_usage(),
+                    Some(other) => {
+                        eprintln!("collie-whistle serve: unknown argument {other:?}");
+                        std::process::exit(2);
+                    }
+                    None => {
+                        eprintln!("collie-whistle serve: argument is not valid UTF-8");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                serve_main();
+            }
+        }
+        "health" => {
+            std::process::exit(health::run(&args[1..]));
+        }
+        "init" => {
+            std::process::exit(init::run(&args[1..]));
+        }
+        other => {
+            eprintln!("collie-whistle: unknown command or option {other:?}");
+            eprintln!("Try 'collie-whistle --help' for usage.");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn serve_main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("collie-whistle: cannot start runtime: {e}");
+            std::process::exit(1);
+        });
+    rt.block_on(serve_async());
+}
+
+async fn serve_async() {
     let d = Config::default();
     let config = Config {
         max_messages: env("WHISTLE_MAX_MESSAGES", d.max_messages),
@@ -167,10 +248,11 @@ async fn main() {
         token: token(),
         ..d
     };
+    let backup = backup_tunnel();
     let (listener, listen) = bind_listener().await;
     eprintln!("collie-whistle: listening on {listen}");
     tokio::select! {
-        r = collie_whistle::serve_with_backup(listener, config, std::env::var("WHISTLE_BACKUP_TUNNEL").ok()) => {
+        r = collie_whistle::serve_with_backup(listener, config, backup) => {
             if let Err(e) = r {
                 eprintln!("collie-whistle: {e}");
                 std::process::exit(1);
