@@ -1,0 +1,14 @@
+{
+  "builder": "docker.io/library/rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32",
+  "platforms": {
+    "amd64": "sha256:6e755102b9e4a18a3c93569df0ea75c38881c9d1e4d82d46521835dc09e16095",
+    "arm64": "sha256:9e01e2262610f9bd0fb7b5c1eb7306e2312c23d80443eeee8aff10445d0159e6"
+  },
+  "actions": {
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "dtolnay/rust-toolchain": "e3de266d830a87de7ef0d2a8fd0427848d6e58f1",
+    "Swatinem/rust-cache": "e9d7b9f1e587218970671bac74e5511ed9506e6a",
+    "actions/upload-artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02",
+    "actions/download-artifact": "d3f86a106a0bac45b974a628896c90dbdf5c8093"
+  }
+}

@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  # Manual runs exercise the same tests and upload artifacts without publishing.
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == '0cwa/collie-whistle'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      amd64: ${{ steps.push.outputs.amd64 }}
+      arm64: ${{ steps.push.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish only a new or identical image index
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release/publish.sh image
+
+  release:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Verify anonymous pulls, publish and check GitHub downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AMD64_DIGEST: ${{ needs.image.outputs.amd64 }}
+          ARM64_DIGEST: ${{ needs.image.outputs.arm64 }}
+        run: tools/release/publish.sh release
