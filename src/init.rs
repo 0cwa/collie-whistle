@@ -706,11 +706,21 @@ fn parse_service_unit(unit_contents: &str) -> ParsedServiceUnit {
     let mut env_files = Vec::new();
     let mut in_service = false;
 
-    for raw_line in unit_contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
+    let mut lines = unit_contents
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(['#', ';']));
+    while let Some(raw_line) = lines.next() {
+        let mut logical = raw_line.to_string();
+        // An unescaped trailing backslash joins the next non-comment line with a space.
+        while (logical.len() - logical.trim_end_matches('\\').len()) % 2 == 1 {
+            logical.pop();
+            logical.push(' ');
+            let Some(next) = lines.next() else {
+                break;
+            };
+            logical.push_str(next);
         }
+        let line = logical.trim();
         if line.starts_with('[') && line.ends_with(']') {
             in_service = line == "[Service]";
             continue;
@@ -797,12 +807,13 @@ fn parse_systemctl_environment_files(val: &str) -> Vec<String> {
     if s.is_empty() {
         return Vec::new();
     }
-    if !s.contains("(ignore_errors=") {
+    const METADATA: &str = " (ignore_errors=";
+    if !s.contains(METADATA) {
         return s.split_whitespace().map(|p| p.to_string()).collect();
     }
     let mut out = Vec::new();
     while !s.is_empty() {
-        if let Some(idx) = s.find("(ignore_errors=") {
+        if let Some(idx) = s.find(METADATA) {
             let path_part = s[..idx].trim();
             let after = &s[idx..];
             if let Some(end_paren) = after.find(')') {
@@ -822,13 +833,13 @@ fn parse_systemctl_environment_files(val: &str) -> Vec<String> {
 #[cfg(any(unix, test))]
 fn verify_systemctl_show_output(stdout: &str, expected_env: &Path) -> Result<(), String> {
     let mut service_type: Option<&str> = None;
-    let mut env_files_raw: Option<&str> = None;
+    let mut env_files = Vec::new();
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if let Some(v) = line.strip_prefix("Type=") {
             service_type = Some(v.trim());
         } else if let Some(v) = line.strip_prefix("EnvironmentFiles=") {
-            env_files_raw = Some(v.trim());
+            env_files.extend(parse_systemctl_environment_files(v));
         }
     }
 
@@ -841,9 +852,6 @@ fn verify_systemctl_show_output(stdout: &str, expected_env: &Path) -> Result<(),
         ));
     }
 
-    let env_files = env_files_raw
-        .map(parse_systemctl_environment_files)
-        .unwrap_or_default();
     if env_files.is_empty() {
         return Err(format!(
             "loaded systemd user unit collie-whistle.service has no effective EnvironmentFiles= (expected {})",
@@ -851,28 +859,24 @@ fn verify_systemctl_show_output(stdout: &str, expected_env: &Path) -> Result<(),
         ));
     }
 
+    let [entry] = env_files.as_slice() else {
+        return Err(format!(
+            "loaded systemd user unit collie-whistle.service has multiple EnvironmentFiles entries ({env_files:?}), expected only {}",
+            expected_env.display()
+        ));
+    };
     let expected_canon = fs::canonicalize(expected_env)
         .map_err(|e| format!("cannot canonicalize {expected_env:?}: {e}"))?;
-    let mut matched_expected = false;
-    for entry in &env_files {
-        let entry_canon = fs::canonicalize(Path::new(entry)).map_err(|e| {
-            format!(
-                "loaded systemd user unit collie-whistle.service uses EnvironmentFiles entry {entry:?}, which cannot be resolved ({e}) and does not match {}",
-                expected_canon.display()
-            )
-        })?;
-        if entry_canon != expected_canon {
-            return Err(format!(
-                "loaded systemd user unit collie-whistle.service uses conflicting EnvironmentFiles entry {entry:?} ({}), expected {}",
-                entry_canon.display(),
-                expected_canon.display()
-            ));
-        }
-        matched_expected = true;
-    }
-    if !matched_expected {
+    let entry_canon = fs::canonicalize(entry).map_err(|e| {
+        format!(
+            "loaded systemd user unit collie-whistle.service uses EnvironmentFiles entry {entry:?}, which cannot be resolved ({e}) and does not match {}",
+            expected_canon.display()
+        )
+    })?;
+    if entry_canon != expected_canon {
         return Err(format!(
-            "loaded systemd user unit collie-whistle.service does not reference {}",
+            "loaded systemd user unit collie-whistle.service uses conflicting EnvironmentFiles entry {entry:?} ({}), expected {}",
+            entry_canon.display(),
             expected_canon.display()
         ));
     }
@@ -1217,6 +1221,12 @@ mod tests {
         assert!(verify_unit_matches(&unit_a, &unit_path, &env_a).is_ok());
         assert!(verify_unit_matches(&unit_a, &unit_path, &env_b).is_err());
 
+        let continued = format!(
+            "[Service]\nType=\\\n# comment\n  notify\nEnvironmentFile=\\\n  {}\n",
+            env_a.display()
+        );
+        assert!(verify_unit_matches(&continued, &unit_path, &env_a).is_ok());
+
         // Missing EnvironmentFile=
         assert!(verify_unit_matches("[Service]\nType=notify\n", &unit_path, &env_a).is_err());
 
@@ -1258,7 +1268,7 @@ mod tests {
     fn verify_systemctl_show_output_checks_type_and_env_files() {
         let dir = std::env::temp_dir().join(format!("whistle-show-{}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
-        let env_a = dir.join("env_a");
+        let env_a = dir.join("cfg(ignore_errors=no)");
         let env_b = dir.join("env_b");
         fs::write(&env_a, "WHISTLE_LISTEN=127.0.0.1:8080\n").unwrap();
         fs::write(&env_b, "WHISTLE_LISTEN=127.0.0.1:8081\n").unwrap();
@@ -1280,6 +1290,12 @@ mod tests {
             env_b.display()
         );
         assert!(verify_systemctl_show_output(&conflict_out, &env_a).is_err());
+
+        let repeated = format!(
+            "Type=notify\nEnvironmentFiles={0} (ignore_errors=no) {0} (ignore_errors=yes)\n",
+            env_b.display()
+        );
+        assert!(verify_systemctl_show_output(&repeated, &env_b).is_err());
 
         // Type=simple is rejected.
         let wrong_type = format!(
