@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query", "json"] }
 base64 = "0.22"
 form_urlencoded = "1"
