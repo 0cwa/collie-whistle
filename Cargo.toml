@@ -15,7 +15,7 @@ name = "collie-whistle"
 path = "src/main.rs"
 
 [dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query", "json"] }
 base64 = "0.22"
